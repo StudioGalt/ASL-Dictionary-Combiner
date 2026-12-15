@@ -1,0 +1,13 @@
+# Disposable Blender comparison / scratch files
+*.blend
+*.blend1
+build_comparison_blend.py
+
+# Legacy uncompressed JSON clips (only compact SGB1 .bin clips are tracked)
+web/assets/clips/*.json
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

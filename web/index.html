@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Studio Galt — SLERP Dictionary Combiner</title>
+  <link rel="stylesheet" href="./styles.css?v=7" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span>Studio Galt — SLERP Dictionary Combiner</span>
+        <span class="brand-pill">Three.js · MIT</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-demo" title="Load a sample 3-sign sequence">Load Demo</button>
+        <button id="btn-load-txt" title="Upload a saved .txt project file (or drag-and-drop onto window)">Load .txt</button>
+        <input id="file-load-txt" type="file" accept=".txt,text/plain" style="display:none" />
+        <button id="btn-skeleton" title="Toggle 116-bone Unreal (Deform Rig) overlay">Skeleton</button>
+        <div class="export-menu-wrap">
+          <button id="btn-export-menu" class="primary" title="Export project .txt, video .webm, animated .glb, .bvh, or baked JSON">Export ▾</button>
+          <div id="export-menu" class="export-menu hidden">
+            <button data-export="txt">
+              <span class="em-title">Project File (.txt)</span>
+              <span class="em-desc">Re-upload anytime to recreate this exact animation &amp; settings</span>
+            </button>
+            <div class="export-sep"></div>
+            <button data-export="webm">
+              <span class="em-title">Video (.webm)</span>
+              <span class="em-desc">Record one full playback pass from the current camera angle</span>
+            </button>
+            <button data-export="glb_full">
+              <span class="em-title">Animated GLB — Mesh + Rig (.glb)</span>
+              <span class="em-desc">Full Galtis 8 avatar + hair + baked 30 fps animation</span>
+            </button>
+            <button data-export="glb_anim">
+              <span class="em-title">Anim-Only GLB — Skeleton (.glb)</span>
+              <span class="em-desc">Lightweight 116-bone rig + animation (~250 KB) for Unreal/Blender</span>
+            </button>
+            <button data-export="bvh">
+              <span class="em-title">Mocap BVH (.bvh)</span>
+              <span class="em-desc">Standard skeleton motion for Blender, Maya, Unreal, Cascadeur</span>
+            </button>
+            <button data-export="baked_json">
+              <span class="em-title">Baked Quaternions (.json)</span>
+              <span class="em-desc">Full baked frame-by-frame quaternions &amp; pelvis track</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <aside class="sidebar">
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>Quick Gloss Input</span>
+        </div>
+        <div class="input-row">
+          <input id="gloss-input" type="text" placeholder="e.g. hello, elaborate, world, elastic" />
+          <button id="btn-apply-gloss" class="primary">Build</button>
+        </div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>Active Sequence (<span id="seq-count">0</span>)</span>
+          <button id="btn-clear-seq" class="ghost" style="padding:2px 6px;font-size:11px;">Clear</button>
+        </div>
+        <div id="sequence-list" class="sequence-list">
+          <div class="seq-empty">Click signs below or type a gloss sequence above.</div>
+        </div>
+      </div>
+
+      <div class="sidebar-section grow">
+        <div class="section-title">
+          <span>Sign Dictionary (<span id="dict-count">0</span>)</span>
+        </div>
+        <input id="dict-search" type="search" placeholder="Filter dictionary..." />
+        <div id="dict-list" class="dict-list"></div>
+      </div>
+    </aside>
+
+    <main class="viewport-wrap">
+      <div id="canvas-host"></div>
+
+      <div class="hud-top-left">
+        <div class="hud-badge">
+          <span id="hud-dot" class="hud-dot"></span>
+          <span id="hud-label" class="hud-label">Loading Galtis 8…</span>
+        </div>
+        <div class="hud-badge">
+          <span id="hud-sub" class="hud-sub">116-bone Unreal (Deform Rig)</span>
+        </div>
+      </div>
+
+      <div class="hud-cams">
+        <button data-cam="front">Front</button>
+        <button data-cam="threequarter">3/4 View</button>
+        <button data-cam="hands">Hands</button>
+        <button data-cam="side">Side</button>
+      </div>
+
+      <div id="loading-overlay" class="loading-overlay">
+        <div class="spinner"></div>
+        <div id="loading-text">Loading Galtis 8 &amp; dictionary manifest…</div>
+      </div>
+    </main>
+
+    <footer class="timeline-bar">
+      <div class="transport-row">
+        <div class="transport-left">
+          <button id="btn-play" class="primary">Play</button>
+          <button id="btn-step-back" title="Previous frame (Left Arrow)">◀</button>
+          <button id="btn-step-fwd" title="Next frame (Right Arrow)">▶</button>
+          <button id="btn-restart" title="Jump to start">⏮</button>
+          <span id="timecode" class="timecode">0.00s / 0.00s (f 0 / 0)</span>
+        </div>
+
+        <div class="sliders-row">
+          <label class="slider-ctrl" title="Playback speed multiplier">
+            Speed
+            <input id="sl-speed" type="range" min="0.25" max="2.0" step="0.05" value="1.0" />
+            <strong id="val-speed">1.00×</strong>
+          </label>
+          <label class="checkbox-ctrl" title="Keep neutral lead-in on first sign and neutral cooldown on last sign">
+            <input id="chk-outer-neutral" type="checkbox" checked />
+            Outer Neutral
+          </label>
+          <label class="checkbox-ctrl">
+            <input id="chk-loop" type="checkbox" checked />
+            Loop
+          </label>
+        </div>
+      </div>
+
+      <div class="transition-row">
+        <label class="select-ctrl" title="Full Mocap plays every recorded FBX frame between keyposes (first sign keeps lead-in, last keeps cooldown); Keypose SLERP interpolates only between F_ poses">
+          Mode
+          <select id="sel-playback-mode">
+            <option value="mocap" selected>Full Mocap (Between Keyposes)</option>
+            <option value="keypose_slerp">Keypose SLERP (Blender Style)</option>
+          </select>
+        </label>
+
+        <label id="ctrl-cut-mode" class="select-ctrl" title="How warm-up and cooldown frames are removed between joined signs">
+          Cut
+          <select id="sel-cut-mode">
+            <option value="keypose" selected>Keyposes Only (Outer Neutral)</option>
+            <option value="fixed">Fixed Trim</option>
+            <option value="none">Full Clips (No Cut)</option>
+          </select>
+        </label>
+
+        <label class="select-ctrl" title="How Sign A transitions into Sign B">
+          Transition
+          <select id="sel-trans-style">
+            <option value="bridge" selected>SLERP Bridge</option>
+            <option value="overlap">Overlap Crossfade</option>
+            <option value="hold">Hold + Bridge</option>
+            <option value="cut">Hard Cut</option>
+          </select>
+        </label>
+
+        <label class="select-ctrl" title="In-between curve for transitions: Velocity-Matched SQUAD carries real mocap momentum across the seam without braking or overshoot">
+          Curve
+          <select id="sel-ease-mode">
+            <option value="squad" selected>Velocity-Matched SQUAD (Smooth)</option>
+            <option value="smoothstep">Smoothstep (ease_in_out)</option>
+            <option value="cubic">Cubic (ease_in_out_cubic)</option>
+            <option value="smootherstep">Smootherstep</option>
+            <option value="easeout">Ease Out</option>
+            <option value="linear">Linear</option>
+          </select>
+        </label>
+
+        <label id="ctrl-blend" class="slider-ctrl" title="SLERP transition frames between signs (12f @ 30fps = 0.40s)">
+          Blend
+          <input id="sl-blend" type="range" min="0" max="30" step="1" value="12" />
+          <strong id="val-blend">12f</strong>
+        </label>
+
+        <label id="ctrl-auto-blend" class="checkbox-ctrl" title="Scale blend duration by arm travel distance (min 8f)">
+          <input id="chk-auto-blend" type="checkbox" />
+          Auto
+        </label>
+
+        <label class="select-ctrl" title="2-bone arm IK push-out to stop hands from clipping through Galtis's chest or head">
+          Anti-Clip
+          <select id="sel-anticlip">
+            <option value="transitions" selected>Transitions Only</option>
+            <option value="off">Off</option>
+            <option value="always">Always</option>
+          </select>
+        </label>
+
+        <label id="ctrl-clearance" class="slider-ctrl" title="Extra safety clearance outside chest/head surface (cm)">
+          Clear
+          <input id="sl-clearance" type="range" min="0" max="8" step="0.5" value="3.5" />
+          <strong id="val-clearance">3.5cm</strong>
+        </label>
+
+        <label id="ctrl-hold" class="slider-ctrl hidden-ctrl" title="Frames to hold Sign A's final pose before bridging">
+          Hold
+          <input id="sl-hold" type="range" min="1" max="12" step="1" value="4" />
+          <strong id="val-hold">4f</strong>
+        </label>
+
+        <label id="ctrl-kp-pad" class="slider-ctrl" title="Extra frames kept before first F_ keypose and after last F_ keypose (0 = exact keypose slice)">
+          KP Pad
+          <input id="sl-kp-pad" type="range" min="0" max="12" step="1" value="0" />
+          <strong id="val-kp-pad">0f</strong>
+        </label>
+
+        <label id="ctrl-trim-in" class="slider-ctrl hidden-ctrl" title="Fixed lead-in frames trimmed on joined signs">
+          Trim In
+          <input id="sl-trim-in" type="range" min="0" max="24" step="1" value="10" />
+          <strong id="val-trim-in">10f</strong>
+        </label>
+
+        <label id="ctrl-trim-out" class="slider-ctrl hidden-ctrl" title="Fixed lead-out frames trimmed on joined signs">
+          Trim Out
+          <input id="sl-trim-out" type="range" min="0" max="24" step="1" value="10" />
+          <strong id="val-trim-out">10f</strong>
+        </label>
+      </div>
+
+      <div id="track-container" class="track-container" title="Click or drag to scrub timeline">
+        <div id="track-segments" class="track-segments"></div>
+        <div id="track-keyposes"></div>
+        <div id="playhead" class="playhead" style="left:0%"></div>
+      </div>
+
+      <div class="legend-row">
+        <div class="legend-items">
+          <span><span class="legend-swatch" style="background:rgba(79,163,255,0.55)"></span>Sign Clip</span>
+          <span><span class="legend-swatch" style="background:rgba(245,158,11,0.65)"></span>SLERP Bridge</span>
+          <span><span class="legend-swatch" style="background:rgba(192,132,252,0.65)"></span>Overlap Crossfade</span>
+          <span><span class="legend-swatch" style="background:#fde047;transform:rotate(45deg)"></span>Keypose (F_)</span>
+        </div>
+        <div>Space: Play/Pause · ←/→: Step Frame · Drag: Orbit · Scroll: Zoom</div>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="./app.js?v=11"></script>
+</body>
+</html>
