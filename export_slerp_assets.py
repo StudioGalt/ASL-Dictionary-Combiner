@@ -292,14 +292,15 @@ def _read_keyposes_for_sign(sign_root: Path, stamp: str) -> list[int]:
             if frames:
                 return sorted(set(frames))
 
-    # 3. Documentation/*ReadMe.txt (Archive & Workspace Upload)
-    doc_dir = upload_dir / "Documentation"
-    if doc_dir.is_dir():
-        for p in doc_dir.glob("*ReadMe.txt"):
-            text = p.read_text(encoding="utf-8", errors="ignore")
-            frames = [int(m.group(1)) for m in re.finditer(r"KeyPose\s+\d+\s*:\s*\r?\n\s*Frame\s*:\s*(\d+)", text, re.I)]
-            if frames:
-                return sorted(set(frames))
+    # 3. Documentation/*ReadMe.txt or upload_dir/*ReadMe.txt (Archive & Workspace Upload)
+    readme_dirs = [upload_dir / "Documentation", upload_dir]
+    for rdir in readme_dirs:
+        if rdir.is_dir():
+            for p in rdir.glob("*ReadMe.txt"):
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                frames = [int(m.group(1)) for m in re.finditer(r"KeyPose\s+\d+\s*:\s*\r?\n\s*Frame\s*:\s*(\d+)", text, re.I)]
+                if frames:
+                    return sorted(set(frames))
 
     return []
 
@@ -553,6 +554,11 @@ def export_sign_clip_fbx(
 
     if bpy.context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
+
+    rig_bone_names = {b.name for b in rig.data.bones}
+    matched_deform = len(deform_names & rig_bone_names)
+    if matched_deform < 100:
+        raise RuntimeError(f"Incompatible legacy rig '{rig.name}' ({matched_deform}/{len(deform_names)} Galtis 8 deform bones)")
 
     for b in rig.data.bones:
         b.use_deform = (b.name in deform_names)
@@ -825,27 +831,54 @@ def export_fingerspelling(rig_blend: Path, out_json: Path) -> dict | None:
     return {"file": out_json.name, "poses": len(pose_keys), "size_kb": size_kb}
 
 
+def _find_upload_dir_for_fbx(fbx: Path, root: Path) -> Path:
+    """Walk up from a Mesh.fbx (in Full/, Game Ready/, FBX Files/, or directly in * Upload/) to the Upload folder."""
+    cur = fbx.parent
+    for _ in range(4):
+        if cur == root or cur == cur.parent:
+            break
+        if cur.name.lower().endswith(" upload") or (cur / "Documentation").is_dir() or (cur / "Poses").is_dir():
+            return cur
+        cur = cur.parent
+    return fbx.parent
+
+
+def _fbx_folder_priority(fbx: Path) -> int:
+    pn = fbx.parent.name.lower()
+    if pn == "full":
+        return 4
+    if pn == "game ready":
+        return 3
+    if pn == "fbx files":
+        return 2
+    return 1
+
+
 def discover_sign_items(source_dirs: list[Path], source_mode: str, limit: int, names: list[str]) -> list[dict]:
     """Discover sign sources across one or more roots (Workspace and/or Archive SG ASL Dictionary).
-    Deduplicates by clip_id, preferring newest date stamp."""
+    Supports Full/, Game Ready/, FBX Files/, and Upload-root Mesh.fbx files (2024-2026 Galtis 8).
+    Deduplicates by clip_id, preferring newest date stamp and highest-priority FBX variant."""
     by_id: dict[str, dict] = {}
 
     for root in source_dirs:
         if not root.is_dir():
             continue
         if source_mode == "fbx":
-            # Matches both Archive (**/FBX Files/Full/SG ASL * Mesh.fbx) and Workspace (SG ASL */* Upload/FBX Files/Full/* Mesh.fbx)
             for fbx in root.rglob("* Mesh.fbx"):
-                if fbx.parent.name.lower() != "full":
+                if not fbx.name.lower().startswith("sg asl "):
                     continue
-                upload_dir = fbx.parents[2]
+                upload_dir = _find_upload_dir_for_fbx(fbx, root)
                 sign_root = upload_dir.parent if (upload_dir.parent / "Scriptable Poses").is_dir() else upload_dir
                 stamp = upload_dir.name[:-7].strip() if upload_dir.name.lower().endswith(" upload") else upload_dir.name
-                cid = slugify(label_from_stamp(stamp))
                 dt = date_tuple_from_stamp(stamp)
+                # Skip pre-2024 legacy Galtis_Rig signs upfront for speed
+                if 0 < dt[0] < 2024:
+                    continue
+                cid = slugify(label_from_stamp(stamp))
+                prio = _fbx_folder_priority(fbx)
                 mtime = fbx.stat().st_mtime
                 prev = by_id.get(cid)
-                if prev is None or (dt, mtime) > (prev["date"], prev["mtime"]):
+                if prev is None or (dt, prio, mtime) > (prev["date"], prev["prio"], prev["mtime"]):
                     by_id[cid] = {
                         "id": cid,
                         "name": label_from_stamp(stamp),
@@ -854,6 +887,7 @@ def discover_sign_items(source_dirs: list[Path], source_mode: str, limit: int, n
                         "path": fbx,
                         "sign_root": sign_root,
                         "date": dt,
+                        "prio": prio,
                         "mtime": mtime,
                     }
         else:
