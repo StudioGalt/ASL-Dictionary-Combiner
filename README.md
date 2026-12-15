@@ -1,4 +1,4 @@
-# Studio Galt — SLERP Dictionary Combiner
+# Studio Galt — ASL Dictionary Combiner
 
 Static Three.js (MIT) web app that combines signs from the [Studio Galt Sign Language Mocap Archive](https://github.com/StudioGalt/Sign-Language-Mocap-Archive) on **Galtis 8** (`116`-bone `Unreal (Deform Rig)`).
 
