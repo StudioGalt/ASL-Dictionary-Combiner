@@ -16,13 +16,28 @@ Static Three.js (MIT) web app that combines signs from the [Studio Galt Sign Lan
 # Export all workspace signs into compact SGB1 .bin clips (4 workers)
 python export_parallel.py --workers 4 --limit 0
 
-# Export the entire Sign-Language-Mocap-Archive (2,662+ signs, incremental)
-python export_parallel.py --workers 4 --limit 0 `
+# Export the entire Sign-Language-Mocap-Archive (Galtis, Mixamo, or MetaHuman)
+python export_parallel.py --rig-profile galtis --workers 8 --limit 0 `
+  --workspace "H:\New Github\Sign-Language-Mocap-Archive\SG ASL Dictionary" `
+  --workspace "H:\Galt Workspace"
+python export_parallel.py --rig-profile mixamo --workers 4 --limit 0 `
+  --workspace "H:\New Github\Sign-Language-Mocap-Archive\SG ASL Dictionary" `
+  --workspace "H:\Galt Workspace"
+python export_parallel.py --rig-profile metahuman --workers 4 --limit 0 `
   --workspace "H:\New Github\Sign-Language-Mocap-Archive\SG ASL Dictionary" `
   --workspace "H:\Galt Workspace"
 ```
-- Reads `Upload\FBX Files\Full\* Mesh.fbx` + keypose frames from `Scriptable Poses\*.txt`, `Poses\CSV\*.csv`, or `Documentation\*ReadMe.txt`.
+- Reads native FBX files (`Full\* Mesh.fbx`, `Mixamo\*Mixamo TPose.fbx`, `Unreal_Engine\*MetaHuman APose.fbx`) + keypose frames from `Scriptable Poses\*.txt`, `Poses\CSV\*.csv`, or `Documentation\*ReadMe.txt`.
 - Never modifies production `.blend` or archive files.
+
+## Native FBX Combiner from Web `.txt` Recipes (Blender)
+Save any sequence from the web combiner via **Export ▾ → Project File (`.txt`)**, then combine the native `.fbx` files directly at full 60 fps:
+```powershell
+H:\blender.exe -b --python combine_fbx_recipe.py -- `
+  --recipe "SG_ASL_Sequence.txt" --rig metahuman --out "combined_metahuman.fbx"
+
+# Supported --rig targets: galtis, metahuman, metahuman_t, mixamo, manny, quinn
+```
 
 ## Hosting on GitHub Pages
 - `.github/workflows/pages.yml` automatically deploys `web/` to GitHub Pages on push to `main` (Settings → Pages → Source: **GitHub Actions**).

@@ -12,7 +12,7 @@
 
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
-import { evaluateSequence, bakeSequenceToAnimationClip } from './slerp-engine.js?v=11';
+import { evaluateSequence, bakeSequenceToAnimationClip } from './slerp-engine.js?v=13';
 
 export function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -124,12 +124,14 @@ export function parseProjectTxt(text) {
 
 // ------------------------------------------------------------------ 2. Full GLB & Animation-Only GLB
 
-export async function exportGLB(state, { animationOnly = false } = {}) {
+export async function exportGLB(state, { animationOnly = false, rigTag = '' } = {}) {
   if (!state.sequence || !state.avatarRoot) {
     throw new Error('No sequence loaded to export.');
   }
-  const base = buildBaseFilename(state.queueIds);
-  const antiClipOpts = { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
+  const base = buildBaseFilename(state.queueIds) + (rigTag ? `_${rigTag}` : '');
+  const antiClipOpts = state.isSkeletonOnly
+    ? { mode: 'off', clearanceCm: 0 }
+    : { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
   const animClip = bakeSequenceToAnimationClip(
     state.sequence,
     state.boneMap,
@@ -141,7 +143,7 @@ export async function exportGLB(state, { animationOnly = false } = {}) {
   // Build export root: full avatarRoot, OR clean skeleton-only clone + tiny 1-tri skin marker
   // (glTF 2.0 requires a `skins` block so Blender/Unreal import the joints as an Armature, not Empties)
   let exportTarget = state.avatarRoot;
-  if (animationOnly) {
+  if (animationOnly && !state.isSkeletonOnly) {
     const clonedBones = [];
     const cloneBoneTree = (node) => {
       const copy = node.isBone ? new THREE.Bone() : new THREE.Object3D();
@@ -191,15 +193,17 @@ export async function exportGLB(state, { animationOnly = false } = {}) {
 
 // ------------------------------------------------------------------ 3. Baked Quaternion JSON
 
-export function exportBakedJSON(state) {
+export function exportBakedJSON(state, { rigTag = '' } = {}) {
   if (!state.sequence) throw new Error('No sequence loaded.');
   const fps = state.sequence.fps || 30;
   const total = Math.max(1, Math.round(state.sequence.totalFrames));
-  const antiClipOpts = { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
+  const antiClipOpts = state.isSkeletonOnly
+    ? { mode: 'off', clearanceCm: 0 }
+    : { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
 
   const rotations = {};
   const translations = {};
-  const transBones = state.sequence.transBones || ['pelvis'];
+  const transBones = state.sequence.transBones || [];
   for (const bn of state.sequence.bones) {
     if (state.boneMap[bn]) rotations[bn] = [];
   }
@@ -221,18 +225,20 @@ export function exportBakedJSON(state) {
     for (const bn of Object.keys(translations)) {
       const p = state.boneMap[bn].position;
       translations[bn].push(
-        Number(p.x.toFixed(3)),
-        Number(p.y.toFixed(3)),
-        Number(p.z.toFixed(3)),
+        Number(p.x.toFixed(4)),
+        Number(p.y.toFixed(4)),
+        Number(p.z.toFixed(4)),
       );
     }
   }
 
-  const base = buildBaseFilename(state.queueIds);
+  const base = buildBaseFilename(state.queueIds) + (rigTag ? `_${rigTag}` : '');
   const payload = {
     version: 2,
     baked: true,
     rig: state.manifest?.rig || 'Galtis 8',
+    rigProfile: state.manifest?.rigProfile || 'galtis',
+    rootBone: state.manifest?.rootBone || 'pelvis',
     fps,
     frameCount: total + 1,
     duration: Number((total / fps).toFixed(3)),
@@ -259,28 +265,41 @@ export function exportBakedJSON(state) {
 
 // ------------------------------------------------------------------ 4. Mocap BVH (.bvh)
 
-export function exportBVH(state) {
-  if (!state.sequence || !state.boneMap.pelvis) {
-    throw new Error('No sequence or pelvis bone available for BVH export.');
+function resolveRootBone(state) {
+  const preferred = state.manifest?.rootBone;
+  if (preferred && state.boneMap[preferred]) return state.boneMap[preferred];
+  if (state.boneMap.pelvis) return state.boneMap.pelvis;
+  if (state.boneMap['mixamorig:Hips']) return state.boneMap['mixamorig:Hips'];
+  return Object.values(state.boneMap).find((b) => !b.parent || !b.parent.isBone) || null;
+}
+
+export function exportBVH(state, { rigTag = '' } = {}) {
+  const rootBone = resolveRootBone(state);
+  if (!state.sequence || !rootBone) {
+    throw new Error('No sequence or root bone available for BVH export.');
   }
   const fps = state.sequence.fps || 30;
   const total = Math.max(1, Math.round(state.sequence.totalFrames));
-  const antiClipOpts = { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
+  const antiClipOpts = state.isSkeletonOnly
+    ? { mode: 'off', clearanceCm: 0 }
+    : { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
 
-  // Build ordered bone list via DFS from pelvis (standard single-root BVH skeleton)
+  // Build ordered bone list via DFS from root bone (standard single-root BVH skeleton)
   const orderedBones = [];
   const lines = ['HIERARCHY'];
-  const rootBone = state.boneMap.pelvis;
 
   function writeJoint(bone, depth, isRoot) {
     const pad = '  '.repeat(depth);
     orderedBones.push({ bone, isRoot });
-    lines.push(`${pad}${isRoot ? 'ROOT' : 'JOINT'} ${bone.name}`);
+    const bvhName = bone.name.startsWith('mixamorig') && !bone.name.includes(':')
+      ? bone.name.replace(/^mixamorig/, 'mixamorig:')
+      : bone.name;
+    lines.push(`${pad}${isRoot ? 'ROOT' : 'JOINT'} ${bvhName}`);
     lines.push(`${pad}{`);
-    // Positions on bones inside avatarRoot are already in cm (avatarRoot.scale = 0.01)
-    const ox = isRoot ? 0 : bone.position.x;
-    const oy = isRoot ? 0 : bone.position.y;
-    const oz = isRoot ? 0 : bone.position.z;
+    const bp = bone.userData?.bindPosition || bone.position;
+    const ox = isRoot ? 0 : bp.x;
+    const oy = isRoot ? 0 : bp.y;
+    const oz = isRoot ? 0 : bp.z;
     lines.push(`${pad}  OFFSET ${ox.toFixed(4)} ${oy.toFixed(4)} ${oz.toFixed(4)}`);
     if (isRoot) {
       lines.push(`${pad}  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation`);
@@ -301,8 +320,6 @@ export function exportBVH(state) {
 
   writeJoint(rootBone, 0, true);
 
-  // Sample rest/bind pose? In glTF, bone.quaternion already encodes local rotation in parent space!
-  // Export local ZXY Euler angles (in degrees) per frame matching standard BVH CHANNELS order.
   const euler = new THREE.Euler(0, 0, 0, 'ZXY');
   const RAD2DEG = 180 / Math.PI;
 
@@ -331,7 +348,7 @@ export function exportBVH(state) {
     lines.push(vals.join(' '));
   }
 
-  const base = buildBaseFilename(state.queueIds);
+  const base = buildBaseFilename(state.queueIds) + (rigTag ? `_${rigTag}` : '');
   const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
   downloadBlob(blob, `${base}.bvh`);
   return { filename: `${base}.bvh`, sizeKB: Math.round(blob.size / 1024), bones: orderedBones.length };

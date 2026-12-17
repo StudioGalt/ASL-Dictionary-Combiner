@@ -81,7 +81,11 @@ function squadEval(q0, q1, s0, s1, t, out) {
   return out.slerpQuaternions(a, b, 2 * t * (1 - t)).normalize();
 }
 
-const TRAVEL_BONES = ['upperarm_r', 'lowerarm_r', 'hand_r', 'upperarm_l', 'lowerarm_l', 'hand_l'];
+const TRAVEL_BONES = [
+  'upperarm_r', 'lowerarm_r', 'hand_r', 'upperarm_l', 'lowerarm_l', 'hand_l',
+  'mixamorig:RightArm', 'mixamorig:RightForeArm', 'mixamorig:RightHand',
+  'mixamorig:LeftArm', 'mixamorig:LeftForeArm', 'mixamorig:LeftHand',
+];
 
 export function applyEase(t, mode = 'squad') {
   const x = Math.max(0, Math.min(1, t));
@@ -297,7 +301,7 @@ function buildKeyposeSlerpSequence(clips, opts) {
   const segments = [];
   const keyposes = [];
   const allBones = new Set();
-  const allTransBones = new Set(['pelvis']);
+  const allTransBones = new Set();
   const fps = clips.length > 0 ? (clips[0].fps || 30) : 30;
   for (const c of clips) {
     for (const bn of c.bones) allBones.add(bn);
@@ -528,7 +532,7 @@ export function buildSequence(clips, options = {}) {
   const segments = [];
   const keyposes = [];
   const allBones = new Set();
-  const allTransBones = new Set(['pelvis']);
+  const allTransBones = new Set();
   const fps = clips[0].fps || 30;
 
   const bounds = clips.map((clip, i) => {
@@ -1149,10 +1153,12 @@ export function bakeSequenceToAnimationClip(sequence, boneMap, name = 'Combined_
 
   const tracks = [];
   for (const [bn, buf] of Object.entries(quatBuffers)) {
-    tracks.push(new THREE.QuaternionKeyframeTrack(`${bn}.quaternion`, times, buf));
+    const targetName = boneMap[bn]?.name || bn;
+    tracks.push(new THREE.QuaternionKeyframeTrack(`${targetName}.quaternion`, times, buf));
   }
   for (const [bn, buf] of Object.entries(posBuffers)) {
-    tracks.push(new THREE.VectorKeyframeTrack(`${bn}.position`, times, buf));
+    const targetName = boneMap[bn]?.name || bn;
+    tracks.push(new THREE.VectorKeyframeTrack(`${targetName}.position`, times, buf));
   }
   return new THREE.AnimationClip(name, total / fps, tracks);
 }

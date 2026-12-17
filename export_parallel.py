@@ -28,6 +28,7 @@ def main():
     ap = argparse.ArgumentParser(description="Parallel incremental SLERP clip exporter")
     ap.add_argument("--blender", type=Path, default=BLENDER_EXE)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--rig-profile", choices=("galtis", "mixamo", "metahuman"), default="galtis")
     ap.add_argument("--workspace", type=Path, action="append", default=[])
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--source", choices=("fbx", "blend"), default="fbx")
@@ -41,6 +42,7 @@ def main():
     t0 = time.time()
     workers = max(1, ns.workers)
     base_args = [
+        "--rig-profile", ns.rig_profile,
         "--source", ns.source,
         "--format", ns.format,
         "--limit", str(ns.limit),
@@ -57,8 +59,20 @@ def main():
     for s in ns.sign:
         base_args.extend(["--sign", s])
 
+    # Ensure reference skeleton GLB exists before parallel shards start (avoids race on rigs/*.glb)
+    if ns.rig_profile != "galtis":
+        rig_glb = ns.out_dir / "rigs" / f"{ns.rig_profile}_rig.glb"
+        if not rig_glb.is_file():
+            prep_cmd = [
+                str(ns.blender), "-b", "--python", str(EXPORTER_PY), "--",
+                "--rig-profile", ns.rig_profile, "--source", ns.source, "--format", ns.format,
+                "--out-dir", str(ns.out_dir), "--limit", "1", "--incremental", "--no-manifest",
+                *[a for ws in ns.workspace for a in ("--workspace", str(ws))],
+            ]
+            subprocess.check_call(prep_cmd)
+
     procs = []
-    print(f"Launching {workers} Blender worker(s) (format={ns.format}, limit={ns.limit or 'ALL'})...", flush=True)
+    print(f"Launching {workers} Blender worker(s) (rig={ns.rig_profile}, format={ns.format}, limit={ns.limit or 'ALL'})...", flush=True)
     for i in range(workers):
         cmd = [
             str(ns.blender), "-b", "--python", str(EXPORTER_PY), "--",
@@ -76,6 +90,7 @@ def main():
     # Merge manifest.json from all exported clips on disk
     merge_cmd = [
         str(ns.blender), "-b", "--python", str(EXPORTER_PY), "--",
+        "--rig-profile", ns.rig_profile,
         "--out-dir", str(ns.out_dir),
         "--source", ns.source,
         "--format", ns.format,

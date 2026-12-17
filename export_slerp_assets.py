@@ -228,7 +228,7 @@ def _ensure_quat_continuity(flat_xyzw: list[float]) -> list[float]:
 
 
 def _load_avatar_bind_info(glb_path: Path) -> tuple[set[str], dict[str, tuple[float, float, float]]]:
-    """Read the 116 deform joint names and their bind-pose local translations from galtis.glb."""
+    """Read joint names and their bind-pose local translations from a rig/avatar GLB."""
     gltf, _ = _parse_glb(glb_path)
     skin_joints = set(gltf["skins"][0]["joints"]) if gltf.get("skins") else set()
     deform_names: set[str] = set()
@@ -240,6 +240,100 @@ def _load_avatar_bind_info(glb_path: Path) -> tuple[set[str], dict[str, tuple[fl
             t = node.get("translation") or [0.0, 0.0, 0.0]
             bind_trans[bn] = (float(t[0]), float(t[1]), float(t[2]))
     return deform_names, bind_trans
+
+
+RIG_PROFILE_CFG = {
+    "galtis": {
+        "label": "Galtis 8 (UE5 116-bone)",
+        "root_bone": "pelvis",
+        "clips_subdir": "clips",
+        "manifest_name": "manifest.json",
+        "rig_glb_rel": "galtis.glb",
+        "export_def_bones": True,
+        "min_bone_match": 100,
+        "globs": ["* Mesh.fbx"],
+        "exclude": ["no mesh", "mixamo", "metahuman", "manny", "quinn", "rigify", "pmx", "soma"],
+        "unit_scale": 0.01,
+    },
+    "mixamo": {
+        "label": "Mixamo (T-Pose 52-bone)",
+        "root_bone": "mixamorig:Hips",
+        "clips_subdir": "clips_mixamo",
+        "manifest_name": "manifest_mixamo.json",
+        "rig_glb_rel": "rigs/mixamo_rig.glb",
+        "export_def_bones": False,
+        "min_bone_match": 48,
+        "globs": ["*Mixamo TPose.fbx", "*Mixamo.fbx"],
+        "exclude": ["no mesh"],
+        "unit_scale": 1.0,
+    },
+    "metahuman": {
+        "label": "MetaHuman (A-Pose UE5)",
+        "root_bone": "pelvis",
+        "clips_subdir": "clips_metahuman",
+        "manifest_name": "manifest_metahuman.json",
+        "rig_glb_rel": "rigs/metahuman_rig.glb",
+        "export_def_bones": False,
+        "min_bone_match": 75,
+        "globs": ["*MetaHuman APose.fbx"],
+        "exclude": [],
+        "unit_scale": 1.0,
+    },
+}
+
+
+def export_skeleton_glb_from_fbx(sample_fbx: Path, out_glb: Path, root_bone_name: str) -> dict:
+    """Export a clean bind-pose skeleton-only GLB (with 1-tri skin marker so GLTFLoader builds a real THREE.Skeleton)."""
+    t0 = time.time()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.fbx(filepath=str(sample_fbx), anim_offset=0.0)
+    rig = bpy.data.objects.get("root") or next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+    if rig is None:
+        raise RuntimeError(f"No armature in reference FBX {sample_fbx}")
+
+    if rig.animation_data:
+        rig.animation_data.action = None
+        for tr in list(rig.animation_data.nla_tracks):
+            rig.animation_data.nla_tracks.remove(tr)
+    for pb in rig.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+        pb.scale = (1.0, 1.0, 1.0)
+    for b in rig.data.bones:
+        b.use_deform = True
+    bpy.context.view_layer.update()
+
+    # Tiny 1-tri mesh skinned to all bones so glTF 2.0 emits a complete `skins[0].joints` array
+    me = bpy.data.meshes.new("RigSkinMarkerMesh")
+    me.from_pydata([(0.0, 0.0, 0.0), (0.001, 0.0, 0.0), (0.0, 0.001, 0.0)], [], [(0, 1, 2)])
+    marker = bpy.data.objects.new("RigSkinMarker", me)
+    bpy.context.scene.collection.objects.link(marker)
+    for b in rig.data.bones:
+        vg = marker.vertex_groups.new(name=b.name)
+        if b.name == root_bone_name:
+            vg.add([0, 1, 2], 1.0, "REPLACE")
+    mod = marker.modifiers.new("Armature", "ARMATURE")
+    mod.object = rig
+
+    for o in bpy.data.objects:
+        o.select_set(o in (rig, marker))
+    bpy.context.view_layer.objects.active = rig
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_glb),
+        export_format="GLB",
+        use_selection=True,
+        export_def_bones=False,
+        export_animations=False,
+        export_skins=True,
+        export_yup=True,
+    )
+    size_kb = round(out_glb.stat().st_size / 1024.0, 1)
+    gltf, _ = _parse_glb(out_glb)
+    n_joints = len(gltf["skins"][0]["joints"]) if gltf.get("skins") else 0
+    print(f"Exported skeleton GLB: {out_glb.name} ({size_kb} KB, {n_joints} joints, {time.time()-t0:.1f}s)", flush=True)
+    return {"file": str(out_glb.name), "size_kb": size_kb, "joints": n_joints, "rootBone": root_bone_name}
 
 
 def _read_keyposes_for_sign(sign_root: Path, stamp: str) -> list[int]:
@@ -311,8 +405,9 @@ def _extract_clip_tracks_from_glb(
     deform_names: set[str],
     bind_trans: dict[str, tuple[float, float, float]] | None = None,
     trans_thresh_cm: float = 0.05,
+    root_bone: str = "pelvis",
 ) -> tuple[dict, dict, int]:
-    """Extract all deform bone rotations + pelvis & any varying deform bone translations."""
+    """Extract all rig bone rotations + root & any varying bone translations."""
     anims = gltf.get("animations") or []
     if not anims:
         return {}, {}, 0
@@ -342,7 +437,7 @@ def _extract_clip_tracks_from_glb(
             vals = _read_accessor(gltf, bin_buf, samp["output"])
             if not vals:
                 continue
-            keep = (node_name == "pelvis")
+            keep = (node_name == root_bone)
             if not keep and bind_trans is not None:
                 bt = bind_trans.get(node_name, (0.0, 0.0, 0.0))
                 max_dev = max(
@@ -400,6 +495,15 @@ def write_sgb1_binary(clip: dict, out_bin: Path, static_rot_eps: float = 0.0005,
         else:
             anim_bones.append(bn)
 
+    all_t_max = 0.0
+    for arr in translations.values():
+        for v in arr:
+            av = abs(v)
+            if av > all_t_max:
+                all_t_max = av
+    # Scale-invariant static threshold (~0.2 mm whether rig coordinates are meters or cm)
+    eff_static_trans_eps = static_trans_eps if all_t_max > 10.0 else min(static_trans_eps, 0.0002)
+
     anim_trans_bones = []
     static_trans = {}
     max_abs_trans = 0.0
@@ -413,8 +517,9 @@ def write_sgb1_binary(clip: dict, out_bin: Path, static_rot_eps: float = 0.0005,
             d = max(abs(arr[i] - x0), abs(arr[i + 1] - y0), abs(arr[i + 2] - z0))
             if d > max_diff:
                 max_diff = d
-        if max_diff <= static_trans_eps:
-            static_trans[bn] = [round(x0, 3), round(y0, 3), round(z0, 3)]
+        if max_diff <= eff_static_trans_eps:
+            digits = 3 if all_t_max > 10.0 else 5
+            static_trans[bn] = [round(x0, digits), round(y0, digits), round(z0, digits)]
         else:
             anim_trans_bones.append(bn)
             for v in arr:
@@ -422,7 +527,7 @@ def write_sgb1_binary(clip: dict, out_bin: Path, static_rot_eps: float = 0.0005,
                 if av > max_abs_trans:
                     max_abs_trans = av
 
-    trans_scale = max(0.01, max_abs_trans / 32000.0)
+    trans_scale = max(1e-5, max_abs_trans / 32000.0)
 
     header = {
         "id": clip["id"],
@@ -498,14 +603,14 @@ def read_sgb1_manifest_entry(bin_path: Path, rel_file: str) -> dict:
     }
 
 
-def _save_clip(clip: dict, out_dir: Path, fmt: str) -> dict:
-    clips_dir = out_dir / "clips"
+def _save_clip(clip: dict, out_dir: Path, fmt: str, clips_subdir: str = "clips") -> dict:
+    clips_dir = out_dir / clips_subdir
     clips_dir.mkdir(parents=True, exist_ok=True)
     cid = clip["id"]
     if fmt == "bin":
         out_path = clips_dir / f"{cid}.bin"
         size_kb = write_sgb1_binary(clip, out_path)
-        rel_file = f"clips/{cid}.bin"
+        rel_file = f"{clips_subdir}/{cid}.bin"
     else:
         rounded = dict(clip)
         rounded["rotations"] = {k: _round_list(v, 4) for k, v in clip["rotations"].items()}
@@ -513,7 +618,7 @@ def _save_clip(clip: dict, out_dir: Path, fmt: str) -> dict:
         out_path = clips_dir / f"{cid}.json"
         out_path.write_text(json.dumps(rounded, separators=(",", ":")), encoding="utf-8")
         size_kb = round(out_path.stat().st_size / 1024.0, 1)
-        rel_file = f"clips/{cid}.json"
+        rel_file = f"{clips_subdir}/{cid}.json"
     return {
         "id": cid,
         "name": clip["name"],
@@ -535,9 +640,11 @@ def export_sign_clip_fbx(
     bind_trans: dict[str, tuple[float, float, float]],
     step: int = 2,
     fmt: str = "bin",
+    rig_profile: str = "galtis",
 ) -> dict:
-    """Export one sign's 116-bone deform animation from Full/* Mesh.fbx."""
+    """Export one sign's animation from a native Galtis, Mixamo, or MetaHuman FBX."""
     t0 = time.time()
+    pcfg = RIG_PROFILE_CFG[rig_profile]
     label = label_from_stamp(stamp)
     clip_id = slugify(label)
 
@@ -557,14 +664,18 @@ def export_sign_clip_fbx(
 
     rig_bone_names = {b.name for b in rig.data.bones}
     matched_deform = len(deform_names & rig_bone_names)
-    if matched_deform < 100:
-        raise RuntimeError(f"Incompatible legacy rig '{rig.name}' ({matched_deform}/{len(deform_names)} Galtis 8 deform bones)")
+    if matched_deform < pcfg["min_bone_match"]:
+        raise RuntimeError(f"Incompatible rig '{rig.name}' ({matched_deform}/{len(deform_names)} expected {rig_profile} bones)")
 
-    for b in rig.data.bones:
-        b.use_deform = (b.name in deform_names)
+    if pcfg["export_def_bones"]:
+        for b in rig.data.bones:
+            b.use_deform = (b.name in deform_names)
+    else:
+        for b in rig.data.bones:
+            b.use_deform = True
 
     act = rig.animation_data.action
-    f_start = max(1, int(round(act.frame_range[0])))
+    f_start = int(round(act.frame_range[0]))
     f_end = int(round(act.frame_range[1]))
     scene.frame_start = f_start
     scene.frame_end = f_end
@@ -576,13 +687,13 @@ def export_sign_clip_fbx(
         o.select_set(o == rig)
     bpy.context.view_layer.objects.active = rig
 
-    with tempfile.TemporaryDirectory(prefix="slerp_fbx_") as td:
+    with tempfile.TemporaryDirectory(prefix=f"slerp_{rig_profile}_") as td:
         tmp_glb = Path(td) / "anim.glb"
         bpy.ops.export_scene.gltf(
             filepath=str(tmp_glb),
             export_format="GLB",
             use_selection=True,
-            export_def_bones=True,
+            export_def_bones=pcfg["export_def_bones"],
             export_animations=True,
             export_animation_mode="ACTIVE_ACTIONS",
             export_force_sampling=True,
@@ -593,8 +704,11 @@ def export_sign_clip_fbx(
         )
         gltf, bin_buf = _parse_glb(tmp_glb)
 
+    # Translation deviation threshold: 0.05 in cm-space (galtis) or 0.0005 in meter-space (mixamo/metahuman)
+    trans_thresh = 0.05 if rig_profile == "galtis" else 0.0005
     rotations, translations, n_frames = _extract_clip_tracks_from_glb(
-        gltf, bin_buf, deform_names, bind_trans=bind_trans
+        gltf, bin_buf, deform_names, bind_trans=bind_trans,
+        trans_thresh_cm=trans_thresh, root_bone=pcfg["root_bone"],
     )
     if n_frames < 2 or not rotations:
         raise RuntimeError(f"Empty animation tracks in FBX for {stamp}")
@@ -609,7 +723,7 @@ def export_sign_clip_fbx(
         "id": clip_id,
         "name": label,
         "stamp": stamp,
-        "source": "fbx_full_mesh",
+        "source": f"fbx_{rig_profile}",
         "fps": round(clip_fps, 2),
         "frameCount": n_frames,
         "duration": round((n_frames - 1) / clip_fps, 3),
@@ -620,9 +734,9 @@ def export_sign_clip_fbx(
         "rotations": rotations,
         "translations": translations,
     }
-    entry = _save_clip(clip, out_dir, fmt)
+    entry = _save_clip(clip, out_dir, fmt, clips_subdir=pcfg["clips_subdir"])
     print(
-        f"Exported FBX ({fmt}): {label:24s} ({n_frames:3d}f @ {clip_fps:.0f}fps, "
+        f"Exported {rig_profile} ({fmt}): {label:24s} ({n_frames:3d}f @ {clip_fps:.0f}fps, "
         f"{len(rotations)}r/{len(translations)}t, {len(keyposes_clip)} kps, "
         f"{entry['size_kb']:5.1f} KB, {time.time()-t0:.1f}s)",
         flush=True,
@@ -854,42 +968,54 @@ def _fbx_folder_priority(fbx: Path) -> int:
     return 1
 
 
-def discover_sign_items(source_dirs: list[Path], source_mode: str, limit: int, names: list[str]) -> list[dict]:
+def discover_sign_items(
+    source_dirs: list[Path],
+    source_mode: str,
+    limit: int,
+    names: list[str],
+    rig_profile: str = "galtis",
+) -> list[dict]:
     """Discover sign sources across one or more roots (Workspace and/or Archive SG ASL Dictionary).
-    Supports Full/, Game Ready/, FBX Files/, and Upload-root Mesh.fbx files (2024-2026 Galtis 8).
+    Supports rig profiles: galtis (Full Mesh FBX), mixamo (Mixamo TPose / Mixamo FBX), metahuman (MetaHuman APose FBX).
     Deduplicates by clip_id, preferring newest date stamp and highest-priority FBX variant."""
+    pcfg = RIG_PROFILE_CFG[rig_profile]
     by_id: dict[str, dict] = {}
 
     for root in source_dirs:
         if not root.is_dir():
             continue
         if source_mode == "fbx":
-            for fbx in root.rglob("* Mesh.fbx"):
-                if not fbx.name.lower().startswith("sg asl "):
-                    continue
-                upload_dir = _find_upload_dir_for_fbx(fbx, root)
-                sign_root = upload_dir.parent if (upload_dir.parent / "Scriptable Poses").is_dir() else upload_dir
-                stamp = upload_dir.name[:-7].strip() if upload_dir.name.lower().endswith(" upload") else upload_dir.name
-                dt = date_tuple_from_stamp(stamp)
-                # Skip pre-2024 legacy Galtis_Rig signs upfront for speed
-                if 0 < dt[0] < 2024:
-                    continue
-                cid = slugify(label_from_stamp(stamp))
-                prio = _fbx_folder_priority(fbx)
-                mtime = fbx.stat().st_mtime
-                prev = by_id.get(cid)
-                if prev is None or (dt, prio, mtime) > (prev["date"], prev["prio"], prev["mtime"]):
-                    by_id[cid] = {
-                        "id": cid,
-                        "name": label_from_stamp(stamp),
-                        "stamp": stamp,
-                        "kind": "fbx",
-                        "path": fbx,
-                        "sign_root": sign_root,
-                        "date": dt,
-                        "prio": prio,
-                        "mtime": mtime,
-                    }
+            for pat in pcfg["globs"]:
+                for fbx in root.rglob(pat):
+                    low_name = fbx.name.lower()
+                    if not low_name.startswith("sg asl "):
+                        continue
+                    if any(ex in low_name for ex in pcfg["exclude"]):
+                        continue
+                    upload_dir = _find_upload_dir_for_fbx(fbx, root)
+                    sign_root = upload_dir.parent if (upload_dir.parent / "Scriptable Poses").is_dir() else upload_dir
+                    stamp = upload_dir.name[:-7].strip() if upload_dir.name.lower().endswith(" upload") else upload_dir.name
+                    dt = date_tuple_from_stamp(stamp)
+                    if rig_profile == "galtis" and 0 < dt[0] < 2024:
+                        continue
+                    cid = slugify(label_from_stamp(stamp))
+                    prio = _fbx_folder_priority(fbx)
+                    if low_name.endswith("mixamo tpose.fbx"):
+                        prio += 10
+                    mtime = fbx.stat().st_mtime
+                    prev = by_id.get(cid)
+                    if prev is None or (dt, prio, mtime) > (prev["date"], prev["prio"], prev["mtime"]):
+                        by_id[cid] = {
+                            "id": cid,
+                            "name": label_from_stamp(stamp),
+                            "stamp": stamp,
+                            "kind": "fbx",
+                            "path": fbx,
+                            "sign_root": sign_root,
+                            "date": dt,
+                            "prio": prio,
+                            "mtime": mtime,
+                        }
         else:
             for bp in root.glob("SG ASL * 2026-*/*Baked.blend"):
                 stamp = bp.parent.name
@@ -906,6 +1032,7 @@ def discover_sign_items(source_dirs: list[Path], source_mode: str, limit: int, n
                         "path": bp,
                         "sign_root": bp.parent,
                         "date": dt,
+                        "prio": 0,
                         "mtime": mtime,
                     }
 
@@ -920,15 +1047,25 @@ def discover_sign_items(source_dirs: list[Path], source_mode: str, limit: int, n
     return items
 
 
-def build_manifest_from_clips_dir(out_dir: Path, rig_stem: str, source_mode: str, fmt: str, avatar_info: dict, fs_info: dict | None) -> dict:
-    """Scan out_dir/clips for exported clips and write a compact sorted manifest.json."""
-    clips_dir = out_dir / "clips"
+def build_manifest_from_clips_dir(
+    out_dir: Path,
+    rig_stem: str,
+    source_mode: str,
+    fmt: str,
+    avatar_info: dict,
+    fs_info: dict | None,
+    rig_profile: str = "galtis",
+) -> dict:
+    """Scan out_dir/<clips_subdir> for exported clips and write a compact sorted manifest."""
+    pcfg = RIG_PROFILE_CFG[rig_profile]
+    clips_subdir = pcfg["clips_subdir"]
+    clips_dir = out_dir / clips_subdir
     entries = []
     if clips_dir.is_dir():
         if fmt == "bin":
             for p in sorted(clips_dir.glob("*.bin")):
                 try:
-                    entries.append(read_sgb1_manifest_entry(p, f"clips/{p.name}"))
+                    entries.append(read_sgb1_manifest_entry(p, f"{clips_subdir}/{p.name}"))
                 except Exception as e:
                     print(f"!! Skipped corrupt bin {p.name}: {e}", flush=True)
         else:
@@ -938,7 +1075,7 @@ def build_manifest_from_clips_dir(out_dir: Path, rig_stem: str, source_mode: str
                     entries.append({
                         "id": d["id"],
                         "name": d["name"],
-                        "file": f"clips/{p.name}",
+                        "file": f"{clips_subdir}/{p.name}",
                         "fps": d["fps"],
                         "frameCount": d["frameCount"],
                         "duration": d["duration"],
@@ -952,14 +1089,17 @@ def build_manifest_from_clips_dir(out_dir: Path, rig_stem: str, source_mode: str
     manifest = {
         "version": 3,
         "format": fmt,
-        "rig": rig_stem,
+        "rigProfile": rig_profile,
+        "rigLabel": pcfg["label"],
+        "rootBone": pcfg["root_bone"],
+        "rig": rig_stem if rig_profile == "galtis" else pcfg["label"],
         "source": source_mode,
         "avatar": avatar_info,
-        "fingerspelling": fs_info,
-        "unitScale": 0.01,
+        "fingerspelling": fs_info if rig_profile == "galtis" else None,
+        "unitScale": pcfg["unit_scale"],
         "clips": entries,
     }
-    m_path = out_dir / "manifest.json"
+    m_path = out_dir / pcfg["manifest_name"]
     m_path.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
     total_mb = sum(e["size_kb"] for e in entries) / 1024.0
     print(f"Wrote {m_path} ({len(entries)} clips, {total_mb:.1f} MB total, manifest {m_path.stat().st_size/1024:.1f} KB).", flush=True)
@@ -968,38 +1108,48 @@ def build_manifest_from_clips_dir(out_dir: Path, rig_stem: str, source_mode: str
 
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    ap = argparse.ArgumentParser(description="Export Galtis GLB and compact SGB1 binary/JSON clips for SLERP Combiner")
+    ap = argparse.ArgumentParser(description="Export Galtis/Mixamo/MetaHuman GLB and compact SGB1 binary/JSON clips")
     ap.add_argument("--rig", type=Path, default=DEFAULT_RIG)
+    ap.add_argument("--rig-profile", choices=tuple(RIG_PROFILE_CFG.keys()), default="galtis")
     ap.add_argument("--workspace", type=Path, action="append", default=[], help="Source dir(s) to scan (repeatable; defaults to H:\\Galt Workspace)")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
-    ap.add_argument("--source", choices=("fbx", "blend"), default="fbx", help="Clip source: Full Mesh FBX (default) or Baked.blend")
+    ap.add_argument("--source", choices=("fbx", "blend"), default="fbx", help="Clip source: Native FBX (default) or Baked.blend")
     ap.add_argument("--format", choices=("bin", "json"), default="bin", help="Clip format: SGB1 binary (default, ~5x smaller) or json")
     ap.add_argument("--limit", type=int, default=25, help="Number of sign clips to export (0 = all)")
     ap.add_argument("--step", type=int, default=2, help="Frame step (2 = 30fps from 60fps)")
     ap.add_argument("--incremental", action="store_true", help="Skip clips whose output file is newer than the source FBX/blend")
     ap.add_argument("--shard", default="", help="Optional worker shard 'i/n' (0-indexed) for parallel batch export")
-    ap.add_argument("--no-manifest", action="store_true", help="Skip writing manifest.json (used by parallel worker shards)")
-    ap.add_argument("--merge-manifest", action="store_true", help="Only rebuild manifest.json from clips/ on disk")
-    ap.add_argument("--clips-only", action="store_true", help="Skip exporting galtis.glb")
+    ap.add_argument("--no-manifest", action="store_true", help="Skip writing manifest (used by parallel worker shards)")
+    ap.add_argument("--merge-manifest", action="store_true", help="Only rebuild manifest from clips on disk")
+    ap.add_argument("--clips-only", action="store_true", help="Skip exporting avatar/skeleton GLB if it already exists")
     ap.add_argument("--skip-fingerspelling", action="store_true", help="Keep existing fingerspelling.json")
     ap.add_argument("--fingerspelling-only", action="store_true", help="Only export fingerspelling.json and update manifest")
     ap.add_argument("--sign", action="append", default=[], help="Filter specific sign name substrings")
     ns = ap.parse_args(argv)
 
+    pcfg = RIG_PROFILE_CFG[ns.rig_profile]
     source_dirs = ns.workspace if ns.workspace else [DEFAULT_WORKSPACE]
     ns.out_dir.mkdir(parents=True, exist_ok=True)
-    m_path = ns.out_dir / "manifest.json"
+    m_path = ns.out_dir / pcfg["manifest_name"]
     existing_manifest = json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else {}
 
-    avatar_glb = ns.out_dir / "galtis.glb"
-    avatar_info = existing_manifest.get("avatar") or {"file": "galtis.glb"}
+    rig_glb = ns.out_dir / pcfg["rig_glb_rel"]
+    avatar_info = existing_manifest.get("avatar") or {"file": pcfg["rig_glb_rel"], "rootBone": pcfg["root_bone"]}
     fs_info = existing_manifest.get("fingerspelling")
 
     if ns.merge_manifest:
-        build_manifest_from_clips_dir(ns.out_dir, ns.rig.stem, ns.source, ns.format, avatar_info, fs_info)
+        if rig_glb.is_file() and "joints" not in avatar_info:
+            gltf_r, _ = _parse_glb(rig_glb)
+            avatar_info = {
+                "file": pcfg["rig_glb_rel"],
+                "size_kb": round(rig_glb.stat().st_size / 1024.0, 1),
+                "joints": len(gltf_r["skins"][0]["joints"]) if gltf_r.get("skins") else 0,
+                "rootBone": pcfg["root_bone"],
+            }
+        build_manifest_from_clips_dir(ns.out_dir, ns.rig.stem, ns.source, ns.format, avatar_info, fs_info, rig_profile=ns.rig_profile)
         return
 
-    if not ns.skip_fingerspelling:
+    if ns.rig_profile == "galtis" and not ns.skip_fingerspelling:
         fs_info = export_fingerspelling(ns.rig, ns.out_dir / "fingerspelling.json")
     if ns.fingerspelling_only:
         if m_path.is_file() and fs_info:
@@ -1008,21 +1158,31 @@ def main():
             print(f"Updated {m_path} with fingerspelling.", flush=True)
         return
 
-    if not ns.clips_only or not avatar_glb.is_file():
-        avatar_info = export_avatar_glb(ns.rig, avatar_glb)
+    items = discover_sign_items(source_dirs, ns.source, ns.limit, ns.sign, rig_profile=ns.rig_profile)
 
-    deform_names, bind_trans = _load_avatar_bind_info(avatar_glb)
-    items = discover_sign_items(source_dirs, ns.source, ns.limit, ns.sign)
+    if ns.rig_profile == "galtis":
+        if not ns.clips_only or not rig_glb.is_file():
+            avatar_info = export_avatar_glb(ns.rig, rig_glb)
+    else:
+        if (not ns.clips_only or not rig_glb.is_file()) and items:
+            info = export_skeleton_glb_from_fbx(items[0]["path"], rig_glb, pcfg["root_bone"])
+            info["file"] = pcfg["rig_glb_rel"]
+            avatar_info = info
+
+    if not rig_glb.is_file():
+        raise RuntimeError(f"Missing reference rig GLB: {rig_glb} (no source items found?)")
+
+    deform_names, bind_trans = _load_avatar_bind_info(rig_glb)
 
     if ns.shard:
         s_idx, s_tot = (int(x) for x in ns.shard.split("/"))
         items = [it for idx, it in enumerate(items) if idx % s_tot == s_idx]
-        print(f"[Shard {s_idx+1}/{s_tot}] Assigned {len(items)} sign(s) (format={ns.format}, incremental={ns.incremental})", flush=True)
+        print(f"[{ns.rig_profile} Shard {s_idx+1}/{s_tot}] Assigned {len(items)} sign(s) (format={ns.format}, incremental={ns.incremental})", flush=True)
     else:
-        print(f"Exporting {len(items)} sign(s) (source={ns.source}, format={ns.format}, step={ns.step}, incremental={ns.incremental})", flush=True)
+        print(f"Exporting {len(items)} {ns.rig_profile} sign(s) (source={ns.source}, format={ns.format}, step={ns.step}, incremental={ns.incremental})", flush=True)
 
     ext = ".bin" if ns.format == "bin" else ".json"
-    clips_dir = ns.out_dir / "clips"
+    clips_dir = ns.out_dir / pcfg["clips_subdir"]
     clips_dir.mkdir(parents=True, exist_ok=True)
     skipped = 0
     exported = 0
@@ -1038,6 +1198,7 @@ def main():
                 export_sign_clip_fbx(
                     it["path"], it["sign_root"], it["stamp"], ns.out_dir,
                     deform_names, bind_trans, step=ns.step, fmt=ns.format,
+                    rig_profile=ns.rig_profile,
                 )
             else:
                 export_sign_clip(it["path"], ns.out_dir, step=ns.step, bind_trans=bind_trans, fmt=ns.format)
@@ -1046,9 +1207,9 @@ def main():
             failed += 1
             print(f"!! Failed {it['stamp']}: {e}", flush=True)
 
-    print(f"Finished: {exported} exported, {skipped} skipped (up-to-date), {failed} failed.", flush=True)
+    print(f"Finished ({ns.rig_profile}): {exported} exported, {skipped} skipped (up-to-date), {failed} failed.", flush=True)
     if not ns.no_manifest:
-        build_manifest_from_clips_dir(ns.out_dir, ns.rig.stem, ns.source, ns.format, avatar_info, fs_info)
+        build_manifest_from_clips_dir(ns.out_dir, ns.rig.stem, ns.source, ns.format, avatar_info, fs_info, rig_profile=ns.rig_profile)
 
 
 if __name__ == "__main__":

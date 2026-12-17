@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Studio Galt — SLERP Dictionary Combiner</title>
-  <link rel="stylesheet" href="./styles.css?v=7" />
+  <link rel="stylesheet" href="./styles.css?v=12" />
   <script type="importmap">
     {
       "imports": {
@@ -31,8 +31,18 @@
           <div id="export-menu" class="export-menu hidden">
             <button data-export="txt">
               <span class="em-title">Project File (.txt)</span>
-              <span class="em-desc">Re-upload anytime to recreate this exact animation &amp; settings</span>
+              <span class="em-desc">Re-upload anytime — or feed into combine_fbx_recipe.py for native FBX</span>
             </button>
+            <div class="export-sep"></div>
+            <div class="export-rig-row">
+              <span>Target Rig</span>
+              <select id="sel-export-rig" title="Choose skeleton &amp; native clip pack for GLB, BVH, and JSON exports">
+                <option value="galtis" selected>Galtis 8 (UE5)</option>
+                <option value="mixamo">Mixamo (Native T-Pose)</option>
+                <option value="metahuman">MetaHuman (Native A-Pose)</option>
+              </select>
+            </div>
+            <div id="export-rig-status" class="export-rig-status ok"></div>
             <div class="export-sep"></div>
             <button data-export="webm">
               <span class="em-title">Video (.webm)</span>
@@ -44,15 +54,15 @@
             </button>
             <button data-export="glb_anim">
               <span class="em-title">Anim-Only GLB — Skeleton (.glb)</span>
-              <span class="em-desc">Lightweight 116-bone rig + animation (~250 KB) for Unreal/Blender</span>
+              <span class="em-desc">Native Target Rig skeleton + baked SLERP animation for Unreal/Blender</span>
             </button>
             <button data-export="bvh">
               <span class="em-title">Mocap BVH (.bvh)</span>
-              <span class="em-desc">Standard skeleton motion for Blender, Maya, Unreal, Cascadeur</span>
+              <span class="em-desc">Native Target Rig motion for Blender, Maya, Unreal, Mixamo, Cascadeur</span>
             </button>
             <button data-export="baked_json">
               <span class="em-title">Baked Quaternions (.json)</span>
-              <span class="em-desc">Full baked frame-by-frame quaternions &amp; pelvis track</span>
+              <span class="em-desc">Full baked frame-by-frame quaternions &amp; bone translations</span>
             </button>
           </div>
         </div>
@@ -252,6 +262,6 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <script type="module" src="./app.js?v=11"></script>
+  <script type="module" src="./app.js?v=13"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { buildSequence, evaluateSequence, synthesizeFingerspellingClip } from './slerp-engine.js?v=11';
+import { buildSequence, evaluateSequence, synthesizeFingerspellingClip } from './slerp-engine.js?v=13';
 import {
   downloadBlob,
   buildBaseFilename,
@@ -11,7 +11,7 @@ import {
   exportBakedJSON,
   exportBVH,
   exportVideoWebM,
-} from './exporters.js?v=11';
+} from './exporters.js?v=13';
 
 const ASSETS_BASE = './assets';
 
@@ -42,6 +42,8 @@ const state = {
   boneMap: {},
   avatarRoot: null,
   skeletonHelper: null,
+  exportRig: 'galtis',     // 'galtis' | 'mixamo' | 'metahuman'
+  rigPacks: {},            // rigProfile -> { manifest, byId, clipCache, rigRoot, boneMap }
 };
 
 // ------------------------------------------------------------------ DOM refs
@@ -66,6 +68,9 @@ const els = {
   btnSkeleton: document.getElementById('btn-skeleton'),
   btnExportMenu: document.getElementById('btn-export-menu'),
   exportMenu: document.getElementById('export-menu'),
+  selExportRig: document.getElementById('sel-export-rig'),
+  exportRigStatus: document.getElementById('export-rig-status'),
+  btnExportGlbFull: document.querySelector('#export-menu button[data-export="glb_full"]'),
   toast: document.getElementById('toast'),
   btnPlay: document.getElementById('btn-play'),
   btnStepBack: document.getElementById('btn-step-back'),
@@ -760,13 +765,158 @@ window.addEventListener('drop', async (e) => {
   }
 });
 
+// ------------------------------------------------------------------ Native Multi-Rig Export Pack Loader (Mixamo / MetaHuman)
+const RIG_MANIFEST_FILES = {
+  mixamo: 'manifest_mixamo.json',
+  metahuman: 'manifest_metahuman.json',
+};
+
+async function ensureRigPackManifest(rigProfile) {
+  if (rigProfile === 'galtis') return null;
+  if (state.rigPacks[rigProfile]?.manifest) return state.rigPacks[rigProfile];
+  const file = RIG_MANIFEST_FILES[rigProfile];
+  if (!file) throw new Error(`Unknown rig profile: ${rigProfile}`);
+  const res = await fetch(`${ASSETS_BASE}/${file}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Native ${rigProfile} pack not exported yet (${file} HTTP ${res.status}).`);
+  const manifest = await res.json();
+  const byId = new Map((manifest.clips || []).map((c) => [c.id, c]));
+  const pack = { manifest, byId, clipCache: new Map(), rigRoot: null, boneMap: null };
+  state.rigPacks[rigProfile] = pack;
+  return pack;
+}
+
+async function ensureRigPackSkeleton(rigProfile) {
+  const pack = await ensureRigPackManifest(rigProfile);
+  if (pack.rigRoot && pack.boneMap) return pack;
+  const loader = new GLTFLoader();
+  const gltf = await loader.loadAsync(`${ASSETS_BASE}/${pack.manifest.avatar.file}?v=12`);
+  const root = gltf.scene;
+  const boneMap = {};
+  root.traverse((obj) => {
+    if (obj.isBone) {
+      obj.userData.bindPosition = obj.position.clone();
+      boneMap[obj.name] = obj;
+      // Three.js GLTFLoader sanitizes colons out of Mixamo bone names ('mixamorig:Hips' -> 'mixamorigHips')
+      if (obj.name.startsWith('mixamorig') && !obj.name.includes(':')) {
+        boneMap[obj.name.replace(/^mixamorig/, 'mixamorig:')] = obj;
+      }
+    }
+  });
+  pack.rigRoot = root;
+  pack.boneMap = boneMap;
+  return pack;
+}
+
+async function buildRigExportState(rigProfile) {
+  if (rigProfile === 'galtis') return { exportState: state, rigTag: '' };
+  const pack = await ensureRigPackSkeleton(rigProfile);
+  const missing = [];
+  const nativeClips = [];
+  for (const id of state.queueIds) {
+    if (id.startsWith('fs:')) {
+      missing.push(`${id.slice(3).toUpperCase()} (Fingerspell)`);
+      continue;
+    }
+    const entry = pack.byId.get(id);
+    if (!entry) {
+      const gEntry = state.manifest?.clips?.find((c) => c.id === id);
+      missing.push(gEntry ? gEntry.name : id);
+      continue;
+    }
+    let clip = pack.clipCache.get(id);
+    if (!clip) {
+      const res = await fetch(`${ASSETS_BASE}/${entry.file}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`Failed to fetch ${entry.file} (HTTP ${res.status})`);
+      clip = entry.file.endsWith('.bin') ? decodeSgb1Clip(await res.arrayBuffer()) : await res.json();
+      pack.clipCache.set(id, clip);
+    }
+    nativeClips.push(clip);
+  }
+  if (missing.length) {
+    throw new Error(`Missing native ${rigProfile} clip(s): ${missing.join(', ')}`);
+  }
+  const sequence = buildSequence(nativeClips, {
+    playbackMode: state.playbackMode,
+    cutMode: state.cutMode,
+    transitionStyle: state.transitionStyle,
+    easeMode: state.easeMode,
+    blendFrames: state.blendFrames,
+    autoBlend: state.autoBlend,
+    holdFrames: state.holdFrames,
+    keyposePad: state.keyposePad,
+    trimLeadIn: state.trimLeadIn,
+    trimLeadOut: state.trimLeadOut,
+    keepOuterNeutral: state.keepOuterNeutral,
+  });
+  const rigTag = rigProfile === 'mixamo' ? 'Mixamo' : 'MetaHuman';
+  return {
+    rigTag,
+    exportState: {
+      ...state,
+      manifest: pack.manifest,
+      sequence,
+      avatarRoot: pack.rigRoot,
+      boneMap: pack.boneMap,
+      isSkeletonOnly: true,
+    },
+  };
+}
+
+async function updateExportRigStatus() {
+  if (!els.exportRigStatus) return;
+  const rig = state.exportRig;
+  if (els.btnExportGlbFull) {
+    els.btnExportGlbFull.disabled = rig !== 'galtis';
+    els.btnExportGlbFull.style.opacity = rig !== 'galtis' ? '0.45' : '';
+  }
+  if (rig === 'galtis') {
+    els.exportRigStatus.textContent = `✓ Native Galtis 8 UE5 (${state.manifest?.clips?.length || 0} signs)`;
+    els.exportRigStatus.className = 'export-rig-status ok';
+    return;
+  }
+  els.exportRigStatus.textContent = `Checking native ${rig} pack…`;
+  els.exportRigStatus.className = 'export-rig-status';
+  try {
+    const pack = await ensureRigPackManifest(rig);
+    const total = state.queueIds.length;
+    const missing = [];
+    for (const id of state.queueIds) {
+      if (id.startsWith('fs:') || !pack.byId.has(id)) {
+        const gEntry = state.manifest?.clips?.find((c) => c.id === id);
+        missing.push(id.startsWith('fs:') ? `${id.slice(3).toUpperCase()} (FS)` : (gEntry ? gEntry.name : id));
+      }
+    }
+    if (!total) {
+      els.exportRigStatus.textContent = `Native ${rig} pack ready (${pack.byId.size} signs)`;
+      els.exportRigStatus.className = 'export-rig-status ok';
+    } else if (missing.length === 0) {
+      els.exportRigStatus.textContent = `✓ All ${total}/${total} signs have native ${rig} clips (${pack.byId.size} total)`;
+      els.exportRigStatus.className = 'export-rig-status ok';
+    } else {
+      els.exportRigStatus.textContent = `⚠ ${total - missing.length}/${total} native — missing: ${missing.slice(0, 3).join(', ')}`;
+      els.exportRigStatus.className = 'export-rig-status warn';
+    }
+  } catch (err) {
+    els.exportRigStatus.textContent = `⚠ ${err.message}`;
+    els.exportRigStatus.className = 'export-rig-status warn';
+  }
+}
+
 // Export dropdown menu
 els.btnExportMenu.addEventListener('click', (e) => {
   e.stopPropagation();
+  const willOpen = els.exportMenu.classList.contains('hidden');
   els.exportMenu.classList.toggle('hidden');
+  if (willOpen) updateExportRigStatus();
 });
 window.addEventListener('click', () => els.exportMenu.classList.add('hidden'));
 els.exportMenu.addEventListener('click', (e) => e.stopPropagation());
+if (els.selExportRig) {
+  els.selExportRig.addEventListener('change', (e) => {
+    state.exportRig = e.target.value;
+    updateExportRigStatus();
+  });
+}
 
 async function runExport(kind) {
   els.exportMenu.classList.add('hidden');
@@ -793,16 +943,19 @@ async function runExport(kind) {
       const res = await exportGLB(state, { animationOnly: false });
       showToast(`Exported ${res.filename} (${res.sizeKB} KB)`);
     } else if (kind === 'glb_anim') {
-      els.btnExportMenu.textContent = 'Baking Anim GLB…';
-      const res = await exportGLB(state, { animationOnly: true });
+      els.btnExportMenu.textContent = `Baking ${state.exportRig} GLB…`;
+      const { exportState, rigTag } = await buildRigExportState(state.exportRig);
+      const res = await exportGLB(exportState, { animationOnly: true, rigTag });
       showToast(`Exported ${res.filename} (${res.sizeKB} KB)`);
     } else if (kind === 'bvh') {
-      els.btnExportMenu.textContent = 'Exporting BVH…';
-      const res = exportBVH(state);
+      els.btnExportMenu.textContent = `Exporting ${state.exportRig} BVH…`;
+      const { exportState, rigTag } = await buildRigExportState(state.exportRig);
+      const res = exportBVH(exportState, { rigTag });
       showToast(`Exported ${res.filename} (${res.sizeKB} KB, ${res.bones} bones)`);
     } else if (kind === 'baked_json') {
-      els.btnExportMenu.textContent = 'Baking JSON…';
-      const res = exportBakedJSON(state);
+      els.btnExportMenu.textContent = `Baking ${state.exportRig} JSON…`;
+      const { exportState, rigTag } = await buildRigExportState(state.exportRig);
+      const res = exportBakedJSON(exportState, { rigTag });
       showToast(`Exported ${res.filename} (${res.sizeKB} KB)`);
     } else if (kind === 'webm') {
       els.btnExportMenu.textContent = 'Recording 0%…';
