@@ -1,8 +1,10 @@
 name: Deploy SLERP Combiner to GitHub Pages
 
 on:
-  push:
-    branches: ["main"]
+  # Manual trigger only while repo is private / Pages is disabled.
+  # Uncomment the push block below once GitHub Pages (Source: GitHub Actions) is enabled.
+  # push:
+  #   branches: ["main"]
   workflow_dispatch:
 
 permissions:
