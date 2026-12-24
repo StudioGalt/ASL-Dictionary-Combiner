@@ -30,13 +30,42 @@ html, body {
 .app-shell {
   display: grid;
   grid-template-columns: 320px 1fr;
-  grid-template-rows: 48px 1fr auto;
+  grid-template-rows: 48px auto 1fr auto;
   grid-template-areas:
     "header header"
+    "banner banner"
     "sidebar viewport"
     "sidebar timeline";
   height: 100vh;
   width: 100vw;
+}
+
+.grammar-banner {
+  grid-area: banner;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 5px 16px;
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.grammar-banner .gb-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid rgba(253, 230, 138, 0.6);
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
 }
 
 /* Header */

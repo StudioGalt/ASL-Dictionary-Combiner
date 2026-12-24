@@ -8,7 +8,7 @@ import {
   synthesizeFingerspellingClip,
   mapPhaseLockedFrame,
   computeSequenceMetrics,
-} from './slerp-engine.js?v=16';
+} from './slerp-engine.js?v=17';
 import {
   downloadBlob,
   buildBaseFilename,
@@ -18,7 +18,7 @@ import {
   exportBakedJSON,
   exportBVH,
   exportVideoWebM,
-} from './exporters.js?v=16';
+} from './exporters.js?v=17';
 
 const ASSETS_BASE = './assets';
 const GITHUB_ISSUES_URL = 'https://github.com/StudioGalt/ASL-Dictionary-Combiner/issues/new';
