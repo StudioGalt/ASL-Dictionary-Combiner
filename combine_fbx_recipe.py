@@ -400,9 +400,9 @@ def build_velocity_bridge_frames(
                     w1 = quat_log(q1a.inverted() @ qn)
                     v1 = clamp_vec(w1 * ((vel_damp * T) / to_dt), max_tang)
 
-                s0 = (q0 @ quat_exp((v0 - d) * 0.5)).normalized()
-                s1 = (q1a @ quat_exp((d - v1) * 0.5)).normalized()
-                q_out = squad_eval(q0, q1a, s0, s1, raw_t)
+                # Clamped Lie-algebra Cubic Hermite spline on SO(3) (avoids >90-deg antipodal s0/s1 wrist flips)
+                phi = d * h01 + v0 * h10 + v1 * h11
+                q_out = (q0 @ quat_exp(phi)).normalized()
 
                 chord_len = (loc1 - loc0).length
                 max_m = max(0.5, chord_len * 0.9)

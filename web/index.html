@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Studio Galt — SLERP Dictionary Combiner</title>
-  <link rel="stylesheet" href="./styles.css?v=12" />
+  <link rel="stylesheet" href="./styles.css?v=15" />
   <script type="importmap">
     {
       "imports": {
@@ -26,6 +26,7 @@
         <button id="btn-load-txt" title="Upload a saved .txt project file (or drag-and-drop onto window)">Load .txt</button>
         <input id="file-load-txt" type="file" accept=".txt,text/plain" style="display:none" />
         <button id="btn-skeleton" title="Toggle 116-bone Unreal (Deform Rig) overlay">Skeleton</button>
+        <button id="btn-compare" title="Work in Progress: Side-by-side A/B comparison of SLERP Bridge vs Motion-Matched Inertialization">Compare A/B (WIP)</button>
         <div class="export-menu-wrap">
           <button id="btn-export-menu" class="primary" title="Export project .txt, video .webm, animated .glb, .bvh, or baked JSON">Export ▾</button>
           <div id="export-menu" class="export-menu hidden">
@@ -119,6 +120,14 @@
         <button data-cam="side">Side</button>
       </div>
 
+      <div id="compare-hud" class="compare-hud hidden">
+        <div class="compare-labels">
+          <div class="compare-tag left"><span class="dot"></span>A · SLERP Bridge (SQUAD)</div>
+          <div class="compare-tag right"><span class="dot"></span>B · Motion-Matched Inertialization (WIP)</div>
+        </div>
+        <div id="compare-metrics" class="compare-metrics"></div>
+      </div>
+
       <div id="loading-overlay" class="loading-overlay">
         <div class="spinner"></div>
         <div id="loading-text">Loading Galtis 8 &amp; dictionary manifest…</div>
@@ -170,10 +179,11 @@
           </select>
         </label>
 
-        <label class="select-ctrl" title="How Sign A transitions into Sign B">
+        <label class="select-ctrl" title="How Sign A transitions into Sign B (MM Inertialize uses Motion-Matched seam search + Bollo C2 Quintic Inertialization)">
           Transition
           <select id="sel-trans-style">
             <option value="bridge" selected>SLERP Bridge</option>
+            <option value="inertialize">MM Inertialize (WIP)</option>
             <option value="overlap">Overlap Crossfade</option>
             <option value="hold">Hold + Bridge</option>
             <option value="cut">Hard Cut</option>
@@ -253,6 +263,7 @@
         <div class="legend-items">
           <span><span class="legend-swatch" style="background:rgba(79,163,255,0.55)"></span>Sign Clip</span>
           <span><span class="legend-swatch" style="background:rgba(245,158,11,0.65)"></span>SLERP Bridge</span>
+          <span><span class="legend-swatch" style="background:rgba(16,185,129,0.75)"></span>MM Inertialize (WIP)</span>
           <span><span class="legend-swatch" style="background:rgba(192,132,252,0.65)"></span>Overlap Crossfade</span>
           <span><span class="legend-swatch" style="background:#fde047;transform:rotate(45deg)"></span>Keypose (F_)</span>
         </div>
@@ -262,6 +273,6 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <script type="module" src="./app.js?v=13"></script>
+  <script type="module" src="./app.js?v=15"></script>
 </body>
 </html>

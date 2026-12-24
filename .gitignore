@@ -1,6 +1,7 @@
-# Disposable Blender comparison / scratch files
+# Disposable Blender comparison / scratch files & local FBX exports
 *.blend
 *.blend1
+*.fbx
 build_comparison_blend.py
 
 # Legacy uncompressed JSON clips (only compact SGB1 .bin clips are tracked)

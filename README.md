@@ -3,7 +3,8 @@
 Static Three.js (MIT) web app that combines signs from the [Studio Galt Sign Language Mocap Archive](https://github.com/StudioGalt/Sign-Language-Mocap-Archive) on **Galtis 8** (`116`-bone `Unreal (Deform Rig)`).
 
 - **Full Mocap Between Keyposes:** Keeps real recorded animation frames between each sign's first and last `F_` keypose (preserving pre-keypose lead-in on the first sign and post-keypose cooldown on the last sign).
-- **Velocity-Matched SQUAD SLERP:** Blends smoothly between signs using clamped C1 Shoemake SQUAD quaternion splines and cubic Hermite bone translations, plus optional transition-only 2-bone arm IK torso anti-clipping.
+- **Velocity-Matched SLERP (Cubic Hermite on SO(3)):** Blends smoothly between signs using clamped C1 Lie-algebra cubic Hermite quaternion splines (eliminating `>90°` antipodal wrist flips) and cubic Hermite bone translations, plus optional transition-only 2-bone arm IK torso anti-clipping.
+- **Motion-Matched Inertialization & Compare A/B *(Work in Progress)*:** Experimental transition mode (`MM Inertialize (WIP)`) and side-by-side **Compare A/B (WIP)** toggle using exit/approach seam search, Bollo C2 quintic inertialization, and ASL finger pre-shaping. Kept as WIP pending continuous conversational ASL mocap data.
 - **Compact `SGB1` Binary Clips:** Quantized `int16` binary format (`~56 KB` raw / `~37 KB` gzipped per sign, `< 0.05°` rotation error, `0.1 mm` translation precision) — scales cleanly to 2,600+ signs (~147 MB total) with windowed instant search.
 - **100% Client-Side Exports:** Project recipes (`.txt`), viewport video (`.webm`), Animated GLB (`.glb`), Anim-Only GLB, BVH (`.bvh`), and Baked JSON.
 

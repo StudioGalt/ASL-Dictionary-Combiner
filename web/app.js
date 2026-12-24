@@ -1,7 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { buildSequence, evaluateSequence, synthesizeFingerspellingClip } from './slerp-engine.js?v=13';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import {
+  buildSequence,
+  evaluateSequence,
+  synthesizeFingerspellingClip,
+  mapPhaseLockedFrame,
+  computeSequenceMetrics,
+} from './slerp-engine.js?v=15';
 import {
   downloadBlob,
   buildBaseFilename,
@@ -11,7 +18,7 @@ import {
   exportBakedJSON,
   exportBVH,
   exportVideoWebM,
-} from './exporters.js?v=13';
+} from './exporters.js?v=15';
 
 const ASSETS_BASE = './assets';
 
@@ -42,6 +49,13 @@ const state = {
   boneMap: {},
   avatarRoot: null,
   skeletonHelper: null,
+  compareMode: false,
+  compareAvatarRoot: null,
+  compareBoneMap: {},
+  compareSkeletonHelper: null,
+  compareSeqA: null,
+  compareSeqB: null,
+  loadedClips: [],
   exportRig: 'galtis',     // 'galtis' | 'mixamo' | 'metahuman'
   rigPacks: {},            // rigProfile -> { manifest, byId, clipCache, rigRoot, boneMap }
 };
@@ -66,6 +80,9 @@ const els = {
   btnLoadTxt: document.getElementById('btn-load-txt'),
   fileLoadTxt: document.getElementById('file-load-txt'),
   btnSkeleton: document.getElementById('btn-skeleton'),
+  btnCompare: document.getElementById('btn-compare'),
+  compareHud: document.getElementById('compare-hud'),
+  compareMetrics: document.getElementById('compare-metrics'),
   btnExportMenu: document.getElementById('btn-export-menu'),
   exportMenu: document.getElementById('export-menu'),
   selExportRig: document.getElementById('sel-export-rig'),
@@ -154,17 +171,18 @@ const grid = new THREE.GridHelper(4, 16, 0x334155, 0x1e293b);
 scene.add(grid);
 
 function setCameraPreset(preset) {
+  const zMult = state.compareMode ? 1.32 : 1.0;
   if (preset === 'front') {
-    camera.position.set(0, 1.48, 2.25);
+    camera.position.set(0, 1.48, 2.25 * zMult);
     controls.target.set(0, 1.42, 0);
   } else if (preset === 'threequarter') {
-    camera.position.set(1.15, 1.54, 1.95);
+    camera.position.set(1.15 * zMult, 1.54, 1.95 * zMult);
     controls.target.set(0, 1.42, 0);
   } else if (preset === 'hands') {
-    camera.position.set(0, 1.42, 1.10);
+    camera.position.set(0, 1.42, 1.15 * zMult);
     controls.target.set(0, 1.38, 0.12);
   } else if (preset === 'side') {
-    camera.position.set(2.15, 1.48, 0.1);
+    camera.position.set(2.15 * zMult, 1.48, 0.1);
     controls.target.set(0, 1.42, 0);
   }
   controls.update();
@@ -323,7 +341,24 @@ async function initApp() {
 
     syncAllControlsFromState();
     renderDictionary();
-    await loadDemoSequence();
+
+    // Optional URL query presets (?signs=...&compare=1&transition=inertialize)
+    const params = new URLSearchParams(window.location.search);
+    const urlTrans = params.get('transition');
+    if (urlTrans && ['bridge', 'inertialize', 'overlap', 'hold', 'cut'].includes(urlTrans)) {
+      state.transitionStyle = urlTrans;
+      syncAllControlsFromState();
+    }
+    const urlSigns = params.get('signs');
+    if (urlSigns) {
+      els.glossInput.value = urlSigns;
+      await applyGlossString();
+    } else {
+      await loadDemoSequence();
+    }
+    if (params.get('compare') === '1') {
+      setCompareMode(true);
+    }
     els.loadingOverlay.classList.add('hidden');
   } catch (err) {
     console.error(err);
@@ -411,7 +446,8 @@ async function rebuildSequence(keepFrame = false) {
     const clip = await loadClip(id);
     if (clip) clips.push(clip);
   }
-  state.sequence = buildSequence(clips, {
+  state.loadedClips = clips;
+  const baseOpts = {
     playbackMode: state.playbackMode,
     cutMode: state.cutMode,
     transitionStyle: state.transitionStyle,
@@ -423,14 +459,121 @@ async function rebuildSequence(keepFrame = false) {
     trimLeadIn: state.trimLeadIn,
     trimLeadOut: state.trimLeadOut,
     keepOuterNeutral: state.keepOuterNeutral,
-  });
+  };
+  state.sequence = buildSequence(clips, baseOpts);
+
+  if (state.compareMode) {
+    state.compareSeqA = buildSequence(clips, {
+      ...baseOpts,
+      playbackMode: 'mocap',
+      transitionStyle: 'bridge',
+      easeMode: 'squad',
+      autoBlend: false,
+    });
+    state.compareSeqB = buildSequence(clips, {
+      ...baseOpts,
+      playbackMode: 'mocap',
+      transitionStyle: 'inertialize',
+      easeMode: 'inertialize',
+      autoBlend: true,
+    });
+    renderCompareMetrics();
+  }
+
   syncControlVisibility();
-  if (!keepFrame || state.timelineFrame > state.sequence.totalFrames) {
+  const activeSeq = state.compareMode && state.compareSeqA ? state.compareSeqA : state.sequence;
+  if (!keepFrame || state.timelineFrame > activeSeq.totalFrames) {
     state.timelineFrame = 0;
   }
   renderSequenceList();
   renderTimelineTrack();
   applyFrame(state.timelineFrame);
+}
+
+function ensureCompareAvatar() {
+  if (state.compareAvatarRoot || !state.avatarRoot) return;
+  const clone = SkeletonUtils.clone(state.avatarRoot);
+  const unitScale = state.manifest?.unitScale ?? 0.01;
+  clone.scale.setScalar(unitScale);
+  clone.position.set(0.52, 0, 0);
+  clone.visible = false;
+  scene.add(clone);
+
+  const bMap = {};
+  clone.traverse((obj) => {
+    if (obj.isBone) {
+      obj.userData.bindPosition = obj.position.clone();
+      bMap[obj.name] = obj;
+    }
+    if (obj.isSkinnedMesh) {
+      obj.frustumCulled = false;
+    }
+  });
+  state.compareAvatarRoot = clone;
+  state.compareBoneMap = bMap;
+  state.compareSkeletonHelper = new THREE.SkeletonHelper(clone);
+  state.compareSkeletonHelper.visible = false;
+  scene.add(state.compareSkeletonHelper);
+}
+
+function renderCompareMetrics() {
+  if (!els.compareMetrics) return;
+  if (!state.compareMode || !state.compareSeqA || !state.compareSeqB) {
+    els.compareMetrics.innerHTML = '';
+    return;
+  }
+  const mA = computeSequenceMetrics(state.compareSeqA);
+  const mB = computeSequenceMetrics(state.compareSeqB);
+  const fmtList = (arr) => (arr.length ? arr.map((n) => `${n}f`).join(', ') : '—');
+  const winSeamB = mB.avgSeamDeg < mA.avgSeamDeg - 0.5;
+  const winSeamA = mA.avgSeamDeg < mB.avgSeamDeg - 0.5;
+  const winAccelB = mB.rmsAccelDegS2 < mA.rmsAccelDegS2;
+  const winAccelA = mA.rmsAccelDegS2 < mB.rmsAccelDegS2;
+  const winVelB = mB.peakAngVelDegS < mA.peakAngVelDegS;
+  const winVelA = mA.peakAngVelDegS < mB.peakAngVelDegS;
+
+  els.compareMetrics.innerHTML = `
+    <span class="cm-hdr">Transition Metric</span>
+    <span class="cm-hdr a">A · SLERP (SQUAD)</span>
+    <span class="cm-hdr b">B · MM Inertialize (WIP)</span>
+    <span class="cm-lbl">Seam Pose Jump (avg)</span>
+    <span class="cm-val ${winSeamA ? 'cm-win' : ''}">${mA.avgSeamDeg}°</span>
+    <span class="cm-val ${winSeamB ? 'cm-win' : ''}">${mB.avgSeamDeg}°</span>
+    <span class="cm-lbl">Blend Durations</span>
+    <span class="cm-val">${fmtList(mA.transitionFrames)}</span>
+    <span class="cm-val">${fmtList(mB.transitionFrames)}</span>
+    <span class="cm-lbl">Peak Arm Speed</span>
+    <span class="cm-val ${winVelA ? 'cm-win' : ''}">${mA.peakAngVelDegS}°/s</span>
+    <span class="cm-val ${winVelB ? 'cm-win' : ''}">${mB.peakAngVelDegS}°/s</span>
+    <span class="cm-lbl">RMS Seam Accel (lower=smoother)</span>
+    <span class="cm-val ${winAccelA ? 'cm-win' : ''}">${mA.rmsAccelDegS2}°/s²</span>
+    <span class="cm-val ${winAccelB ? 'cm-win' : ''}">${mB.rmsAccelDegS2}°/s²</span>
+    <span class="cm-lbl">Total Length</span>
+    <span class="cm-val">${mA.durationSec.toFixed(2)}s (${mA.totalFrames}f)</span>
+    <span class="cm-val">${mB.durationSec.toFixed(2)}s (${mB.totalFrames}f)</span>
+  `;
+}
+
+function setCompareMode(enabled) {
+  state.compareMode = Boolean(enabled);
+  els.btnCompare?.classList.toggle('active-toggle', state.compareMode);
+  els.compareHud?.classList.toggle('hidden', !state.compareMode);
+
+  if (state.compareMode) {
+    ensureCompareAvatar();
+    if (state.avatarRoot) state.avatarRoot.position.set(-0.52, 0, 0);
+    if (state.compareAvatarRoot) state.compareAvatarRoot.visible = true;
+    if (state.compareSkeletonHelper && state.skeletonHelper) {
+      state.compareSkeletonHelper.visible = state.skeletonHelper.visible;
+    }
+    setCameraPreset('front');
+  } else {
+    if (state.avatarRoot) state.avatarRoot.position.set(0, 0, 0);
+    if (state.compareAvatarRoot) state.compareAvatarRoot.visible = false;
+    if (state.compareSkeletonHelper) state.compareSkeletonHelper.visible = false;
+    setCameraPreset('front');
+  }
+  rebuildSequence(true);
 }
 
 function renderSequenceList(activeClipIndex = -1) {
@@ -476,7 +619,7 @@ function renderSequenceList(activeClipIndex = -1) {
 function renderTimelineTrack() {
   els.trackSegments.innerHTML = '';
   els.trackKeyposes.innerHTML = '';
-  const seq = state.sequence;
+  const seq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
   if (!seq || !seq.segments.length) return;
 
   const disp = seq.displaySegments || seq.segments;
@@ -489,6 +632,10 @@ function renderTimelineTrack() {
       div.className = 'track-seg clip' + (clipToggle++ % 2 === 1 ? ' alt' : '');
       div.textContent = seg.label;
       div.title = `${seg.label} (kept clip frames ${seg.startFrame}–${seg.endFrame} of ${seg.clip.frameCount - 1})`;
+    } else if (seg.kind === 'inertialize') {
+      div.className = 'track-seg inertialize';
+      div.textContent = `MM ${durF}f`;
+      div.title = `Motion-Matched Inertialization: ${seg.label} (${durF}f, seam ${seg.matchedSeamDeg?.toFixed?.(1) ?? '?'}° vs ${seg.nomSeamDeg?.toFixed?.(1) ?? '?'}°)`;
     } else if (seg.kind === 'overlap') {
       div.className = 'track-seg overlap';
       div.textContent = `XF ${durF}f`;
@@ -518,10 +665,10 @@ function renderTimelineTrack() {
 let _lastActiveSeqIdx = -1;
 
 function applyFrame(tFrame) {
-  const seq = state.sequence;
+  const seq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
   if (!seq || !seq.segments.length) {
     els.hudLabel.textContent = 'No signs in sequence';
-    els.hudDot.classList.remove('blend');
+    els.hudDot.classList.remove('blend', 'overlap', 'hold', 'inertialize');
     els.timecode.textContent = '0.00s / 0.00s (f 0 / 0)';
     els.playhead.style.left = '0%';
     return;
@@ -529,6 +676,10 @@ function applyFrame(tFrame) {
 
   const antiClipOpts = { mode: state.antiClipMode, clearanceCm: state.clearanceCm };
   const info = evaluateSequence(seq, tFrame, state.boneMap, state.avatarRoot, antiClipOpts);
+  if (state.compareMode && state.compareSeqB && state.compareAvatarRoot) {
+    const frameB = mapPhaseLockedFrame(seq, tFrame, state.compareSeqB);
+    evaluateSequence(state.compareSeqB, frameB, state.compareBoneMap, state.compareAvatarRoot, antiClipOpts);
+  }
   const pct = (tFrame / Math.max(1, seq.totalFrames)) * 100;
   els.playhead.style.left = `${Math.max(0, Math.min(100, pct))}%`;
 
@@ -537,8 +688,16 @@ function applyFrame(tFrame) {
 
   if (info) {
     const acTag = info.antiClipped ? ' · anti-clip' : '';
-    els.hudDot.classList.remove('blend', 'overlap', 'hold');
-    if (info.kind === 'blend') {
+    els.hudDot.classList.remove('blend', 'overlap', 'hold', 'inertialize');
+    if (state.compareMode && (info.kind === 'blend' || info.kind === 'inertialize')) {
+      els.hudLabel.textContent = `Compare Transition: ${info.label} (${Math.round(info.alpha * 100)}%)${acTag}`;
+      els.hudDot.classList.add('inertialize');
+      updatePlayingHighlight(-1);
+    } else if (info.kind === 'inertialize') {
+      els.hudLabel.textContent = `MM Inertialize (WIP): ${info.label} (${Math.round(info.alpha * 100)}%)${acTag}`;
+      els.hudDot.classList.add('inertialize');
+      updatePlayingHighlight(-1);
+    } else if (info.kind === 'blend') {
       els.hudLabel.textContent = `SLERP Bridge: ${info.label} (${Math.round(info.alpha * 100)}%)${acTag}`;
       els.hudDot.classList.add('blend');
       updatePlayingHighlight(-1);
@@ -571,10 +730,12 @@ function syncControlVisibility() {
   els.ctrlAutoBlend.classList.toggle('hidden-ctrl', isCut);
   els.ctrlHold.classList.toggle('hidden-ctrl', !isHold);
   els.ctrlClearance.classList.toggle('hidden-ctrl', state.antiClipMode === 'off');
-  // Overlap Crossfade only applies in Full Mocap mode; in Keypose SLERP switch seamlessly to SLERP Bridge
+  // Overlap Crossfade and Motion-Matched Inertialization only apply in Full Mocap mode
   const optOverlap = els.selTransStyle.querySelector('option[value="overlap"]');
   if (optOverlap) optOverlap.disabled = !isMocap;
-  if (!isMocap && state.transitionStyle === 'overlap') {
+  const optInert = els.selTransStyle.querySelector('option[value="inertialize"]');
+  if (optInert) optInert.disabled = !isMocap;
+  if (!isMocap && (state.transitionStyle === 'overlap' || state.transitionStyle === 'inertialize')) {
     state.transitionStyle = 'bridge';
     els.selTransStyle.value = 'bridge';
   }
@@ -662,7 +823,7 @@ async function loadProjectTxtString(text, filename = 'project.txt') {
   };
   if (s.mode && ['keypose_slerp', 'mocap'].includes(s.mode)) state.playbackMode = s.mode;
   if (s.cut && ['keypose', 'fixed', 'none'].includes(s.cut)) state.cutMode = s.cut;
-  if (s.transition && ['bridge', 'overlap', 'hold', 'cut'].includes(s.transition)) state.transitionStyle = s.transition;
+  if (s.transition && ['bridge', 'inertialize', 'overlap', 'hold', 'cut'].includes(s.transition)) state.transitionStyle = s.transition;
   if (s.curve && ['squad', 'smoothstep', 'cubic', 'smootherstep', 'easeout', 'linear'].includes(s.curve)) state.easeMode = s.curve;
   if (s.blend != null) state.blendFrames = Math.round(asNum(s.blend, state.blendFrames, 0, 30));
   if (s.autoblend != null) state.autoBlend = asBool(s.autoblend, state.autoBlend);
@@ -722,7 +883,14 @@ els.btnDemo.addEventListener('click', loadDemoSequence);
 els.btnSkeleton.addEventListener('click', () => {
   if (!state.skeletonHelper) return;
   state.skeletonHelper.visible = !state.skeletonHelper.visible;
+  if (state.compareSkeletonHelper) {
+    state.compareSkeletonHelper.visible = state.compareMode && state.skeletonHelper.visible;
+  }
   els.btnSkeleton.classList.toggle('active-toggle', state.skeletonHelper.visible);
+});
+
+els.btnCompare?.addEventListener('click', () => {
+  setCompareMode(!state.compareMode);
 });
 
 // Load .txt button & drag-and-drop anywhere onto the window
@@ -988,7 +1156,8 @@ els.exportMenu.querySelectorAll('button[data-export]').forEach((btn) => {
 
 els.btnPlay.addEventListener('click', () => {
   state.playing = !state.playing;
-  if (state.playing && state.sequence && state.timelineFrame >= state.sequence.totalFrames) {
+  const activeSeq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
+  if (state.playing && activeSeq && state.timelineFrame >= activeSeq.totalFrames) {
     state.timelineFrame = 0;
   }
   syncPlayButton();
@@ -1009,14 +1178,15 @@ els.btnStepBack.addEventListener('click', () => {
 els.btnStepFwd.addEventListener('click', () => {
   state.playing = false;
   syncPlayButton();
-  const maxF = state.sequence ? state.sequence.totalFrames : 0;
+  const activeSeq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
+  const maxF = activeSeq ? activeSeq.totalFrames : 0;
   state.timelineFrame = Math.min(maxF, Math.round(state.timelineFrame) + 1);
   applyFrame(state.timelineFrame);
 });
 
 els.selPlaybackMode.addEventListener('change', async (e) => {
   state.playbackMode = e.target.value;
-  if (state.playbackMode === 'keypose_slerp' && state.transitionStyle === 'overlap') {
+  if (state.playbackMode === 'keypose_slerp' && (state.transitionStyle === 'overlap' || state.transitionStyle === 'inertialize')) {
     state.transitionStyle = 'bridge';
     els.selTransStyle.value = 'bridge';
   }
@@ -1102,10 +1272,11 @@ els.slClearance.addEventListener('input', (e) => {
 // Timeline scrubbing
 let scrubbing = false;
 function scrubFromEvent(e) {
-  if (!state.sequence) return;
+  const activeSeq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
+  if (!activeSeq) return;
   const rect = els.trackContainer.getBoundingClientRect();
   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  state.timelineFrame = ratio * state.sequence.totalFrames;
+  state.timelineFrame = ratio * activeSeq.totalFrames;
   applyFrame(state.timelineFrame);
 }
 
@@ -1144,13 +1315,14 @@ function animate(now) {
   const dt = Math.min(0.1, (now - lastTs) / 1000);
   lastTs = now;
 
-  if (state.playing && state.sequence && state.sequence.totalFrames > 0) {
-    state.timelineFrame += dt * state.sequence.fps * state.speed;
-    if (state.timelineFrame >= state.sequence.totalFrames) {
+  const activeSeq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
+  if (state.playing && activeSeq && activeSeq.totalFrames > 0) {
+    state.timelineFrame += dt * activeSeq.fps * state.speed;
+    if (state.timelineFrame >= activeSeq.totalFrames) {
       if (state.loop) {
-        state.timelineFrame = state.timelineFrame % state.sequence.totalFrames;
+        state.timelineFrame = state.timelineFrame % activeSeq.totalFrames;
       } else {
-        state.timelineFrame = state.sequence.totalFrames;
+        state.timelineFrame = activeSeq.totalFrames;
         state.playing = false;
         syncPlayButton();
       }

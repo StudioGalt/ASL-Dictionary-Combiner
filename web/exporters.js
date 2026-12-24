@@ -12,7 +12,7 @@
 
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
-import { evaluateSequence, bakeSequenceToAnimationClip } from './slerp-engine.js?v=13';
+import { evaluateSequence, bakeSequenceToAnimationClip } from './slerp-engine.js?v=15';
 
 export function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);

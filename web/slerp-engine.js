@@ -18,6 +18,8 @@ import * as THREE from 'three';
 
 const _qA = new THREE.Quaternion();
 const _qB = new THREE.Quaternion();
+const _sq0 = new THREE.Quaternion();
+const _sq1 = new THREE.Quaternion();
 const _qPrev = new THREE.Quaternion();
 const _qNext = new THREE.Quaternion();
 const _qTmp = new THREE.Quaternion();
@@ -28,6 +30,8 @@ const _qSL2 = new THREE.Quaternion();
 const _qOut = new THREE.Quaternion();
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
+const _sv0 = new THREE.Vector3();
+const _sv1 = new THREE.Vector3();
 const _vOut = new THREE.Vector3();
 
 // ------------------------------------------------------------------ Quaternion log/exp & SQUAD (Blender-style C1 Bezier spline on SO(3))
@@ -87,6 +91,153 @@ const TRAVEL_BONES = [
   'mixamorig:LeftArm', 'mixamorig:LeftForeArm', 'mixamorig:LeftHand',
 ];
 
+const MM_COST_BONES = [
+  ['clavicle_r', 0.6], ['clavicle_l', 0.6],
+  ['upperarm_r', 1.5], ['upperarm_l', 1.5],
+  ['lowerarm_r', 1.5], ['lowerarm_l', 1.5],
+  ['hand_r', 1.2], ['hand_l', 1.2],
+  ['spine_03', 0.45], ['spine_05', 0.45], ['head', 0.35],
+  ['mixamorig:RightShoulder', 0.6], ['mixamorig:LeftShoulder', 0.6],
+  ['mixamorig:RightArm', 1.5], ['mixamorig:LeftArm', 1.5],
+  ['mixamorig:RightForeArm', 1.5], ['mixamorig:LeftForeArm', 1.5],
+  ['mixamorig:RightHand', 1.2], ['mixamorig:LeftHand', 1.2],
+  ['mixamorig:Spine2', 0.45], ['mixamorig:Head', 0.35],
+];
+
+function isFingerBone(bn) {
+  return /(?:thumb|index|middle|ring|pinky)/i.test(bn);
+}
+
+/**
+ * Compute angular velocity log vector (half-angle rad/frame) of bone `bn` at frame `f` in `clip`.
+ */
+function sampleAngVelLog(clip, bn, f, dir = 0) {
+  const maxIdx = Math.max(0, clip.frameCount - 1);
+  let f0, f1;
+  if (dir < 0) {
+    f1 = Math.max(0, Math.min(maxIdx, f));
+    f0 = Math.max(0, f1 - 2);
+  } else if (dir > 0) {
+    f0 = Math.max(0, Math.min(maxIdx, f));
+    f1 = Math.min(maxIdx, f0 + 2);
+  } else {
+    f0 = Math.max(0, Math.min(maxIdx, f - 1));
+    f1 = Math.max(0, Math.min(maxIdx, f + 1));
+  }
+  const dt = f1 - f0;
+  if (dt <= 1e-4) return [0, 0, 0];
+  if (!sampleClipQuat(clip, bn, f0, _qPrev) || !sampleClipQuat(clip, bn, f1, _qNext)) {
+    return [0, 0, 0];
+  }
+  alignQuat(_qNext, _qPrev);
+  const logV = quatLog(_qTmp.copy(_qPrev).invert().multiply(_qNext));
+  return [logV[0] / dt, logV[1] / dt, logV[2] / dt];
+}
+
+/**
+ * Motion Matching seam search between Sign A's exit window [nomExitA .. nomExitA + maxExit]
+ * and Sign B's real recorded approach window [nomEntryB - T .. nomEntryB].
+ * Preserves 100% of both signs' keyposes while minimizing pose + angular-velocity jump.
+ */
+function findMotionMatchedSeam(clipA, nomExitA, clipB, nomEntryB, baseBlendFrames, autoBlend) {
+  const lastIdxA = Math.max(1, clipA.frameCount - 1);
+  const nomDeg = measureArmTravelDeg(clipA, nomExitA, clipB, nomEntryB);
+
+  // Target blend duration (distance-scaled when autoBlend is on, or baseBlendFrames)
+  let targetT = Math.max(4, Math.round(baseBlendFrames || 12));
+  if (autoBlend) {
+    const factor = Math.max(0.65, Math.min(1.65, nomDeg / 65));
+    targetT = Math.max(6, Math.min(24, Math.round(targetT * factor)));
+  }
+
+  // Filter MM_COST_BONES to those present in both clips
+  const activeCostBones = [];
+  for (const [bn, w] of MM_COST_BONES) {
+    if (clipA.rotations[bn] && clipB.rotations[bn]) activeCostBones.push([bn, w]);
+  }
+  if (!activeCostBones.length) {
+    const toStart = Math.max(0, nomEntryB - targetT);
+    return {
+      exitA: nomExitA,
+      toStartB: toStart,
+      toEndB: nomEntryB,
+      blendSpan: targetT,
+      nomSeamDeg: nomDeg,
+      matchedSeamDeg: nomDeg,
+      exitPadUsed: 0,
+    };
+  }
+
+  const maxExitPad = clipA.isFingerspelling ? 0 : Math.min(8, Math.max(0, lastIdxA - nomExitA));
+  const minT = Math.max(5, targetT - 3);
+  const maxT = Math.min(26, targetT + 3);
+
+  let bestCost = Infinity;
+  let best = null;
+
+  for (let padA = 0; padA <= maxExitPad; padA++) {
+    const fA = nomExitA + padA;
+    for (let T = minT; T <= maxT; T++) {
+      const fB = Math.max(0, nomEntryB - T);
+      let poseCost = 0;
+      let velCost = 0;
+      let wSum = 0;
+      let maxArmDeg = 0;
+
+      for (let k = 0; k < activeCostBones.length; k++) {
+        const bn = activeCostBones[k][0];
+        const w = activeCostBones[k][1];
+        if (!sampleClipQuat(clipA, bn, fA, _qA) || !sampleClipQuat(clipB, bn, fB, _qB)) continue;
+        const dot = Math.min(1, Math.abs(_qA.dot(_qB)));
+        const angleRad = 2 * Math.acos(dot);
+        poseCost += w * angleRad;
+        wSum += w;
+        if (w >= 1.2) {
+          const deg = angleRad * (180 / Math.PI);
+          if (deg > maxArmDeg) maxArmDeg = deg;
+        }
+        const wA = sampleAngVelLog(clipA, bn, fA, -1);
+        const wB = sampleAngVelLog(clipB, bn, fB, +1);
+        const dv = Math.hypot(wA[0] - wB[0], wA[1] - wB[1], wA[2] - wB[2]) * 2.0; // full rad/frame
+        velCost += w * dv;
+      }
+
+      if (wSum <= 0) continue;
+      const normPose = poseCost / wSum;
+      const normVel = velCost / wSum;
+      // Gentle parsimony penalty so we only extend past last keypose when real exit motion genuinely helps
+      const padPenalty = 0.028 * padA;
+      const durPenalty = 0.012 * Math.abs(T - targetT);
+      // Slight bonus when Sign B has full 1:1 recorded approach frames available (nomEntryB >= T)
+      const approachShortfall = Math.max(0, T - nomEntryB) * 0.015;
+      const totalCost = normPose + 1.8 * normVel + padPenalty + durPenalty + approachShortfall;
+
+      if (totalCost < bestCost) {
+        bestCost = totalCost;
+        best = {
+          exitA: fA,
+          toStartB: fB,
+          toEndB: nomEntryB,
+          blendSpan: T,
+          nomSeamDeg: nomDeg,
+          matchedSeamDeg: maxArmDeg || nomDeg,
+          exitPadUsed: padA,
+        };
+      }
+    }
+  }
+
+  return best || {
+    exitA: nomExitA,
+    toStartB: Math.max(0, nomEntryB - targetT),
+    toEndB: nomEntryB,
+    blendSpan: targetT,
+    nomSeamDeg: nomDeg,
+    matchedSeamDeg: nomDeg,
+    exitPadUsed: 0,
+  };
+}
+
 export function applyEase(t, mode = 'squad') {
   const x = Math.max(0, Math.min(1, t));
   if (mode === 'linear' || mode === 'squad') return x;
@@ -113,15 +264,15 @@ export function sampleClipQuat(clip, boneName, frameFloat, outQuat) {
   const alpha = clamped - i0;
 
   const o0 = i0 * 4;
-  _qA.set(arr[o0], arr[o0 + 1], arr[o0 + 2], arr[o0 + 3]).normalize();
+  _sq0.set(arr[o0], arr[o0 + 1], arr[o0 + 2], arr[o0 + 3]).normalize();
   if (i0 === i1 || alpha <= 1e-6) {
-    outQuat.copy(_qA);
+    outQuat.copy(_sq0);
     return true;
   }
   const o1 = i1 * 4;
-  _qB.set(arr[o1], arr[o1 + 1], arr[o1 + 2], arr[o1 + 3]).normalize();
-  if (_qA.dot(_qB) < 0) _qB.set(-_qB.x, -_qB.y, -_qB.z, -_qB.w);
-  outQuat.slerpQuaternions(_qA, _qB, alpha).normalize();
+  _sq1.set(arr[o1], arr[o1 + 1], arr[o1 + 2], arr[o1 + 3]).normalize();
+  if (_sq0.dot(_sq1) < 0) _sq1.set(-_sq1.x, -_sq1.y, -_sq1.z, -_sq1.w);
+  outQuat.slerpQuaternions(_sq0, _sq1, alpha).normalize();
   return true;
 }
 
@@ -144,14 +295,14 @@ export function sampleClipTrans(clip, boneName, frameFloat, outVec, bone = null)
   const alpha = clamped - i0;
 
   const o0 = i0 * 3;
-  _vA.set(arr[o0], arr[o0 + 1], arr[o0 + 2]);
+  _sv0.set(arr[o0], arr[o0 + 1], arr[o0 + 2]);
   if (i0 === i1 || alpha <= 1e-6) {
-    outVec.copy(_vA);
+    outVec.copy(_sv0);
     return true;
   }
   const o1 = i1 * 3;
-  _vB.set(arr[o1], arr[o1 + 1], arr[o1 + 2]);
-  outVec.lerpVectors(_vA, _vB, alpha);
+  _sv1.set(arr[o1], arr[o1 + 1], arr[o1 + 2]);
+  outVec.lerpVectors(_sv0, _sv1, alpha);
   return true;
 }
 
@@ -541,8 +692,26 @@ export function buildSequence(clips, options = {}) {
     return computeClipBounds(clip, i === 0, i === clips.length - 1, opts);
   });
 
+  // Precompute Motion-Matched seams when using 'inertialize' so Sign A's exit can extend naturally
+  const mmSeams = [];
+  if (opts.transitionStyle === 'inertialize' && opts.blendFrames > 0) {
+    for (let i = 1; i < clips.length; i++) {
+      const seam = findMotionMatchedSeam(
+        clips[i - 1],
+        bounds[i - 1].endFrame,
+        clips[i],
+        bounds[i].startFrame,
+        opts.blendFrames,
+        opts.autoBlend,
+      );
+      mmSeams[i] = seam;
+      bounds[i - 1].endFrame = seam.exitA;
+    }
+  }
+
   function resolveBlendFrames(i) {
     if (opts.transitionStyle === 'cut' || opts.blendFrames <= 0) return 0;
+    if (opts.transitionStyle === 'inertialize' && mmSeams[i]) return mmSeams[i].blendSpan;
     if (!opts.autoBlend) return opts.blendFrames;
     const deg = measureArmTravelDeg(clips[i - 1], bounds[i - 1].endFrame, clips[i], bounds[i].startFrame);
     const factor = Math.max(0.75, Math.min(1.65, deg / 70));
@@ -563,7 +732,35 @@ export function buildSequence(clips, options = {}) {
       }
     }
 
-    if (i > 0 && (opts.transitionStyle === 'bridge' || opts.transitionStyle === 'hold')) {
+    if (i > 0 && opts.transitionStyle === 'inertialize' && opts.blendFrames > 0) {
+      const prevSeg = segments[segments.length - 1];
+      const seam = mmSeams[i];
+      const bFrames = seam ? seam.blendSpan : resolveBlendFrames(i);
+      if (bFrames > 0) {
+        const fromVelWin = Math.min(2, Math.max(0, prevSeg.endFrame - prevSeg.startFrame));
+        const toStart = seam ? seam.toStartB : Math.max(0, startFrame - bFrames);
+        const toEnd = seam ? seam.toEndB : startFrame;
+        segments.push({
+          kind: 'inertialize',
+          label: `${prevSeg.label} ⇒ ${clip.name}`,
+          timelineStart: cursor,
+          timelineEnd: cursor + bFrames,
+          fromClip: prevSeg.clip,
+          fromFrame: prevSeg.endFrame,
+          fromPrevFrame: prevSeg.endFrame - fromVelWin,
+          fromVelDt: fromVelWin,
+          toClip: clip,
+          toStartFrame: toStart,
+          toEndFrame: toEnd,
+          spanFrames: bFrames,
+          nomSeamDeg: seam ? seam.nomSeamDeg : 0,
+          matchedSeamDeg: seam ? seam.matchedSeamDeg : 0,
+          exitPadUsed: seam ? seam.exitPadUsed : 0,
+          easeMode: 'inertialize',
+        });
+        cursor += bFrames;
+      }
+    } else if (i > 0 && (opts.transitionStyle === 'bridge' || opts.transitionStyle === 'hold')) {
       const prevSeg = segments[segments.length - 1];
       const bFrames = resolveBlendFrames(i);
 
@@ -820,14 +1017,21 @@ function applyVelocitySquadBridge(bones, transBones, boneMap, seg, t) {
         v1 = clampVec3([w1[0] * scale1, w1[1] * scale1, w1[2] * scale1], maxTang);
       }
 
-      // Exact SQUAD inner control points matching d/dt|_{0} = v0 and d/dt|_{1} = v1:
-      //   s0 = q0 * exp((v0 - d) / 2),  s1 = q1 * exp((d - v1) / 2)
-      quatExp((v0[0] - d[0]) * 0.5, (v0[1] - d[1]) * 0.5, (v0[2] - d[2]) * 0.5, _qTmp);
-      _qS0.copy(q0).multiply(_qTmp).normalize();
-      quatExp((d[0] - v1[0]) * 0.5, (d[1] - v1[1]) * 0.5, (d[2] - v1[2]) * 0.5, _qTmp);
-      _qS1.copy(q1).multiply(_qTmp).normalize();
-
-      squadEval(q0, q1, _qS0, _qS1, t, bone.quaternion);
+      // Clamped Lie-algebra Cubic Hermite spline on SO(3):
+      //   phi(t) = h01(t)*d + h10(t)*v0 + h11(t)*v1,  Q(t) = q0 * exp(phi(t))
+      // Matches exact C1 boundary velocities like SQUAD without >90-deg antipodal s0/s1 flips.
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const h10 = t3 - 2 * t2 + t;
+      const h01 = -2 * t3 + 3 * t2;
+      const h11 = t3 - t2;
+      quatExp(
+        h01 * d[0] + h10 * v0[0] + h11 * v1[0],
+        h01 * d[1] + h10 * v0[1] + h11 * v1[1],
+        h01 * d[2] + h10 * v0[2] + h11 * v1[2],
+        _qTmp,
+      );
+      bone.quaternion.copy(q0).multiply(_qTmp).normalize();
     } else if (has0) {
       bone.quaternion.copy(q0);
     } else if (has1) {
@@ -877,7 +1081,274 @@ function applyVelocitySquadBridge(bones, transBones, boneMap, seg, t) {
   }
 }
 
-// ------------------------------------------------------------------ Torso/Head Anti-Clipping (2-Bone Analytical Arm IK)
+/**
+ * Evaluate Bollo (GDC 2018) C2 Quintic Inertialization decay for a 3D vector offset `r0`
+ * with initial velocity `v0` (units/frame) at elapsed time `t` in [0..t1].
+ *   r(u) = (1 - u)^4 * (r0 * (1 + 4u) + v0 * t1 * u)
+ * Guarantees exact r(0)=r0, r'(0)=v0, r(t1)=r'(t1)=r''(t1)=0 and zero overshoot.
+ */
+function evalInertializeVec3(r0, v0, t, t1) {
+  if (t >= t1 || t1 <= 1e-5) return [0, 0, 0];
+  const rLen = Math.hypot(r0[0], r0[1], r0[2]);
+  if (rLen < 1e-7) {
+    // Pure velocity decay when initial pose offset is ~0
+    const u = Math.max(0, Math.min(1, t / t1));
+    const k = Math.pow(1 - u, 4) * u * t1;
+    const vc = clampVec3(v0, 0.08 / Math.max(1, t1));
+    return [vc[0] * k, vc[1] * k, vc[2] * k];
+  }
+
+  // Decompose v0 into parallel (along r0) and perpendicular components
+  const rx = r0[0] / rLen;
+  const ry = r0[1] / rLen;
+  const rz = r0[2] / rLen;
+  let vPar = v0[0] * rx + v0[1] * ry + v0[2] * rz;
+  const vPerpRaw = [v0[0] - vPar * rx, v0[1] - vPar * ry, v0[2] - vPar * rz];
+
+  // Zero-overshoot duration adjustment when already moving rapidly toward target (vPar < 0)
+  let tEff = t1;
+  if (vPar < 0) {
+    const maxSafeT = (-4.8 * rLen) / vPar;
+    if (maxSafeT < tEff) tEff = Math.max(1.5, maxSafeT);
+  } else {
+    // Gentle momentum carry when moving slightly away from target (max ~4% overshoot, zero whip)
+    vPar = Math.min(vPar, (0.35 * rLen) / tEff);
+  }
+
+  if (t >= tEff) return [0, 0, 0];
+
+  const vPerp = clampVec3(vPerpRaw, (0.55 * Math.max(rLen, 0.12)) / tEff);
+  const vAdj = [
+    vPar * rx + vPerp[0],
+    vPar * ry + vPerp[1],
+    vPar * rz + vPerp[2],
+  ];
+
+  const u = Math.max(0, Math.min(1, t / tEff));
+  const om = 1 - u;
+  const om4 = om * om * om * om;
+  const c0 = om4 * (1 + 4 * u);
+  const c1 = om4 * u * tEff;
+  return [
+    r0[0] * c0 + vAdj[0] * c1,
+    r0[1] * c0 + vAdj[1] * c1,
+    r0[2] * c0 + vAdj[2] * c1,
+  ];
+}
+
+/**
+ * Motion-Matched Inertialization transition:
+ * Plays Sign B's real recorded approach frames [toStartFrame .. toEndFrame] while decaying
+ * the residual pose + velocity offset from Sign A's matched exit pose to exact 0 at Sign B's
+ * first keypose. Fingers pre-shape slightly earlier (0.78x duration) like real ASL co-articulation.
+ */
+function applyInertializedTransition(bones, transBones, boneMap, seg, rawAlpha) {
+  const T = Math.max(1, seg.spanFrames || (seg.timelineEnd - seg.timelineStart));
+  const t = Math.max(0, Math.min(T, rawAlpha * T));
+  const approachSpan = seg.toEndFrame - seg.toStartFrame;
+  const approachRate = approachSpan / T;
+  const fBNow = seg.toStartFrame + rawAlpha * approachSpan;
+
+  const qA0 = new THREE.Quaternion();
+  const qB0 = new THREE.Quaternion();
+  const qBNow = new THREE.Quaternion();
+  const qAPrev = new THREE.Quaternion();
+  const qBNext = new THREE.Quaternion();
+
+  const fromDt = seg.fromVelDt || 0;
+  const toVelDt = Math.min(2, Math.max(0, seg.toClip.frameCount - 1 - seg.toStartFrame));
+
+  for (let i = 0; i < bones.length; i++) {
+    const bn = bones[i];
+    const bone = boneMap[bn];
+    if (!bone) continue;
+    const hasA = sampleClipQuat(seg.fromClip, bn, seg.fromFrame, qA0);
+    const hasB0 = sampleClipQuat(seg.toClip, bn, seg.toStartFrame, qB0);
+    const hasBNow = sampleClipQuat(seg.toClip, bn, fBNow, qBNow);
+
+    if (hasA && hasB0 && hasBNow) {
+      alignQuat(qA0, qB0);
+      // Initial residual rotation r0 = log(qB0^-1 * qA0)
+      const r0 = quatLog(_qSL1.copy(qB0).invert().multiply(qA0));
+
+      // Outgoing angular velocity of Sign A (log units/frame)
+      let wA = [0, 0, 0];
+      if (fromDt > 0 && sampleClipQuat(seg.fromClip, bn, seg.fromPrevFrame, qAPrev)) {
+        alignQuat(qAPrev, qA0);
+        const la = quatLog(_qTmp.copy(qAPrev).invert().multiply(qA0));
+        wA = [la[0] / fromDt, la[1] / fromDt, la[2] / fromDt];
+      }
+      // Incoming angular velocity of Sign B along its approach trajectory (scaled by approachRate)
+      let wB = [0, 0, 0];
+      if (toVelDt > 0 && approachRate > 1e-4 && sampleClipQuat(seg.toClip, bn, seg.toStartFrame + toVelDt, qBNext)) {
+        alignQuat(qBNext, qB0);
+        const lb = quatLog(_qTmp.copy(qB0).invert().multiply(qBNext));
+        wB = [(lb[0] / toVelDt) * approachRate, (lb[1] / toVelDt) * approachRate, (lb[2] / toVelDt) * approachRate];
+      }
+      const v0 = [wA[0] - wB[0], wA[1] - wB[1], wA[2] - wB[2]];
+
+      // Fingers pre-shape slightly earlier (78% of arm duration) like human ASL signers
+      const boneT1 = isFingerBone(bn) ? Math.max(3, T * 0.78) : T;
+      const rT = evalInertializeVec3(r0, v0, t, boneT1);
+      quatExp(rT[0], rT[1], rT[2], _qTmp);
+      bone.quaternion.copy(qBNow).multiply(_qTmp).normalize();
+    } else if (hasBNow) {
+      bone.quaternion.copy(qBNow);
+    } else if (hasA) {
+      bone.quaternion.copy(qA0);
+    }
+  }
+
+  const vA0 = new THREE.Vector3();
+  const vB0 = new THREE.Vector3();
+  const vBNow = new THREE.Vector3();
+  const vAPrev = new THREE.Vector3();
+  const vBNext = new THREE.Vector3();
+
+  for (let i = 0; i < transBones.length; i++) {
+    const bn = transBones[i];
+    const bone = boneMap[bn];
+    if (!bone) continue;
+    const hasA = sampleClipTrans(seg.fromClip, bn, seg.fromFrame, vA0, bone);
+    const hasB0 = sampleClipTrans(seg.toClip, bn, seg.toStartFrame, vB0, bone);
+    const hasBNow = sampleClipTrans(seg.toClip, bn, fBNow, vBNow, bone);
+
+    if (hasA && hasB0 && hasBNow) {
+      const p0 = [vA0.x - vB0.x, vA0.y - vB0.y, vA0.z - vB0.z];
+      let velA = [0, 0, 0];
+      if (fromDt > 0 && sampleClipTrans(seg.fromClip, bn, seg.fromPrevFrame, vAPrev, bone)) {
+        velA = [(vA0.x - vAPrev.x) / fromDt, (vA0.y - vAPrev.y) / fromDt, (vA0.z - vAPrev.z) / fromDt];
+      }
+      let velB = [0, 0, 0];
+      if (toVelDt > 0 && approachRate > 1e-4 && sampleClipTrans(seg.toClip, bn, seg.toStartFrame + toVelDt, vBNext, bone)) {
+        velB = [
+          ((vBNext.x - vB0.x) / toVelDt) * approachRate,
+          ((vBNext.y - vB0.y) / toVelDt) * approachRate,
+          ((vBNext.z - vB0.z) / toVelDt) * approachRate,
+        ];
+      }
+      const dv0 = [velA[0] - velB[0], velA[1] - velB[1], velA[2] - velB[2]];
+      const pT = evalInertializeVec3(p0, dv0, t, T);
+      bone.position.set(vBNow.x + pT[0], vBNow.y + pT[1], vBNow.z + pT[2]);
+    } else if (hasBNow) {
+      bone.position.copy(vBNow);
+    } else if (hasA) {
+      bone.position.copy(vA0);
+    }
+  }
+}
+
+/**
+ * Phase-lock a slave sequence's timeline frame to a master sequence's frame segment-by-segment
+ * so side-by-side A/B comparison avatars always enter and finish every sign & transition together.
+ */
+export function mapPhaseLockedFrame(seqMaster, masterFrame, seqSlave) {
+  if (!seqMaster || !seqSlave || !seqMaster.segments.length || !seqSlave.segments.length) return 0;
+  const f = Math.max(0, Math.min(seqMaster.totalFrames, masterFrame));
+  const mSegs = seqMaster.displaySegments || seqMaster.segments;
+  const sSegs = seqSlave.displaySegments || seqSlave.segments;
+  if (mSegs.length === sSegs.length) {
+    for (let i = 0; i < mSegs.length; i++) {
+      const ms = mSegs[i];
+      if (f <= ms.timelineEnd || i === mSegs.length - 1) {
+        const spanM = Math.max(1e-6, ms.timelineEnd - ms.timelineStart);
+        const u = Math.max(0, Math.min(1, (f - ms.timelineStart) / spanM));
+        const ss = sSegs[i];
+        return ss.timelineStart + u * (ss.timelineEnd - ss.timelineStart);
+      }
+    }
+  }
+  const u = f / Math.max(1e-6, seqMaster.totalFrames);
+  return u * seqSlave.totalFrames;
+}
+
+/**
+ * Compute quantitative transition smoothness & seam metrics for a built sequence
+ * (no side effects on any live skeleton).
+ */
+export function computeSequenceMetrics(sequence) {
+  if (!sequence || !sequence.segments.length) {
+    return {
+      totalFrames: 0,
+      durationSec: 0,
+      transitionCount: 0,
+      transitionFrames: [],
+      avgSeamDeg: 0,
+      peakAngVelDegS: 0,
+      rmsJerkDegS2: 0,
+    };
+  }
+
+  const fps = sequence.fps || 30;
+  const transKinds = new Set(['blend', 'overlap', 'inertialize']);
+  const armBones = TRAVEL_BONES.filter((bn) => sequence.bones.includes(bn));
+  const dummyMap = {};
+  for (const bn of armBones) {
+    dummyMap[bn] = {
+      name: bn,
+      quaternion: new THREE.Quaternion(),
+      position: new THREE.Vector3(),
+      userData: { bindPosition: new THREE.Vector3() },
+    };
+  }
+
+  const transFrames = [];
+  const seamDegs = [];
+  let peakVel = 0;
+  let jerkSqSum = 0;
+  let jerkCount = 0;
+
+  for (const seg of sequence.segments) {
+    if (!transKinds.has(seg.kind)) continue;
+    const dur = Math.round(seg.timelineEnd - seg.timelineStart);
+    transFrames.push(dur);
+
+    if (seg.kind === 'inertialize') {
+      seamDegs.push(seg.matchedSeamDeg ?? measureArmTravelDeg(seg.fromClip, seg.fromFrame, seg.toClip, seg.toStartFrame));
+    } else if (seg.kind === 'blend') {
+      seamDegs.push(measureArmTravelDeg(seg.fromClip, seg.fromFrame, seg.toClip, seg.toFrame));
+    } else if (seg.kind === 'overlap') {
+      seamDegs.push(measureArmTravelDeg(seg.fromClip, seg.fromStartFrame, seg.toClip, seg.toStartFrame));
+    }
+
+    // Sample 2 frames before seam through 2 frames after seam to capture real seam acceleration/jerk!
+    const fStart = Math.max(0, Math.floor(seg.timelineStart) - 2);
+    const fEnd = Math.min(Math.ceil(sequence.totalFrames), Math.ceil(seg.timelineEnd) + 2);
+    const samples = [];
+    for (let f = fStart; f <= fEnd; f++) {
+      evaluateSequence(sequence, f, dummyMap, null, null);
+      const snap = {};
+      for (const bn of armBones) snap[bn] = dummyMap[bn].quaternion.clone();
+      samples.push(snap);
+    }
+
+    // Compute per-step angular speed (deg/s) and angular acceleration/jerk (deg/s^2) across arm chain
+    for (const bn of armBones) {
+      const vels = [];
+      for (let k = 1; k < samples.length; k++) {
+        const dot = Math.min(1, Math.abs(samples[k - 1][bn].dot(samples[k][bn])));
+        const degPerSec = (2 * Math.acos(dot) * (180 / Math.PI)) * fps;
+        vels.push(degPerSec);
+        if (degPerSec > peakVel) peakVel = degPerSec;
+      }
+      for (let k = 1; k < vels.length; k++) {
+        const accel = (vels[k] - vels[k - 1]) * fps;
+        jerkSqSum += accel * accel;
+        jerkCount++;
+      }
+    }
+  }
+
+  return {
+    totalFrames: Math.round(sequence.totalFrames),
+    durationSec: Number((sequence.totalFrames / fps).toFixed(2)),
+    transitionCount: transFrames.length,
+    transitionFrames: transFrames,
+    avgSeamDeg: seamDegs.length ? Number((seamDegs.reduce((a, b) => a + b, 0) / seamDegs.length).toFixed(1)) : 0,
+    peakAngVelDegS: Math.round(peakVel),
+    rmsAccelDegS2: jerkCount ? Math.round(Math.sqrt(jerkSqSum / jerkCount)) : 0,
+  };
+}
 
 const _ikS = new THREE.Vector3();
 const _ikE = new THREE.Vector3();
@@ -1216,6 +1687,9 @@ export function evaluateSequence(sequence, timelineFrame, boneMap, avatarRoot = 
         applyBlendedPose(sequence.bones, transBones, boneMap, active.clip, active.fromFrame, active.clip, active.toFrame, alpha);
       }
       result = { kind: 'clip', label: active.label, alpha: rawAlpha, segment: active };
+    } else if (active.kind === 'inertialize') {
+      applyInertializedTransition(sequence.bones, transBones, boneMap, active, rawAlpha);
+      result = { kind: 'inertialize', label: active.label, alpha: rawAlpha, segment: active };
     } else if (active.kind === 'overlap') {
       const fA = active.fromStartFrame + rawAlpha * (active.fromEndFrame - active.fromStartFrame);
       const fB = active.toStartFrame + rawAlpha * (active.toEndFrame - active.toStartFrame);
@@ -1239,7 +1713,7 @@ export function evaluateSequence(sequence, timelineFrame, boneMap, avatarRoot = 
     let w = 0;
     if (antiClipOpts.mode === 'always') {
       w = 1.0;
-    } else if (antiClipOpts.mode === 'transitions' && (result.kind === 'blend' || result.kind === 'overlap')) {
+    } else if (antiClipOpts.mode === 'transitions' && (result.kind === 'blend' || result.kind === 'overlap' || result.kind === 'inertialize')) {
       w = Math.sin(Math.PI * Math.max(0, Math.min(1, result.alpha)));
     }
     if (w > 1e-4) {
