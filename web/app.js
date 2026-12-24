@@ -8,7 +8,7 @@ import {
   synthesizeFingerspellingClip,
   mapPhaseLockedFrame,
   computeSequenceMetrics,
-} from './slerp-engine.js?v=15';
+} from './slerp-engine.js?v=16';
 import {
   downloadBlob,
   buildBaseFilename,
@@ -18,9 +18,10 @@ import {
   exportBakedJSON,
   exportBVH,
   exportVideoWebM,
-} from './exporters.js?v=15';
+} from './exporters.js?v=16';
 
 const ASSETS_BASE = './assets';
+const GITHUB_ISSUES_URL = 'https://github.com/StudioGalt/ASL-Dictionary-Combiner/issues/new';
 
 // ------------------------------------------------------------------ state
 const state = {
@@ -81,6 +82,18 @@ const els = {
   fileLoadTxt: document.getElementById('file-load-txt'),
   btnSkeleton: document.getElementById('btn-skeleton'),
   btnCompare: document.getElementById('btn-compare'),
+  btnFeedback: document.getElementById('btn-feedback'),
+  feedbackModal: document.getElementById('feedback-modal'),
+  btnFeedbackClose: document.getElementById('btn-feedback-close'),
+  btnFeedbackCancel: document.getElementById('btn-feedback-cancel'),
+  btnFeedbackCopy: document.getElementById('btn-feedback-copy'),
+  btnFeedbackSubmit: document.getElementById('btn-feedback-submit'),
+  fbSignGroup: document.getElementById('fb-sign-group'),
+  fbSignSelect: document.getElementById('fb-sign-select'),
+  fbSignCustom: document.getElementById('fb-sign-custom'),
+  fbCategory: document.getElementById('fb-category'),
+  fbDetails: document.getElementById('fb-details'),
+  fbIncludeCtx: document.getElementById('fb-include-ctx'),
   compareHud: document.getElementById('compare-hud'),
   compareMetrics: document.getElementById('compare-metrics'),
   btnExportMenu: document.getElementById('btn-export-menu'),
@@ -1294,8 +1307,195 @@ els.trackContainer.addEventListener('pointerup', () => {
   scrubbing = false;
 });
 
+// ------------------------------------------------------------------ Submit Feedback Modal
+const FB_CATEGORIES = {
+  sign: [
+    'Animation / Handshape Quality',
+    'Transition / Blending Issue',
+    'Body / Hand Clipping',
+    'Wrong Sign or Timing',
+    'Other Sign Issue',
+  ],
+  general: [
+    'Feature Request / Suggestion',
+    'Bug Report',
+    'Export Issue (GLB / BVH / WebM / TXT)',
+    'General Comment',
+  ],
+};
+
+function getDisplaySignName(id) {
+  if (id.startsWith('fs:')) return `${id.slice(3).toUpperCase()} (Fingerspell)`;
+  const c = (state.manifest?.clips || []).find((m) => m.id === id);
+  return c ? c.name : id;
+}
+
+function getFeedbackType() {
+  const checked = els.feedbackModal?.querySelector('input[name="fb-type"]:checked');
+  return checked ? checked.value : 'sign';
+}
+
+function syncFeedbackModalFields() {
+  const fbType = getFeedbackType();
+  const isSign = fbType === 'sign';
+  els.fbSignGroup?.classList.toggle('hidden-ctrl', !isSign);
+
+  if (els.fbCategory) {
+    const opts = FB_CATEGORIES[fbType] || FB_CATEGORIES.general;
+    els.fbCategory.innerHTML = '';
+    for (const label of opts) {
+      const o = document.createElement('option');
+      o.value = label;
+      o.textContent = label;
+      els.fbCategory.appendChild(o);
+    }
+  }
+}
+
+function populateFeedbackSignList() {
+  if (!els.fbSignSelect || !els.fbSignCustom) return;
+  els.fbSignSelect.innerHTML = '';
+  const ids = state.queueIds || [];
+
+  if (!ids.length) {
+    els.fbSignSelect.classList.add('hidden-ctrl');
+    els.fbSignCustom.classList.remove('hidden-ctrl');
+    els.fbSignCustom.value = '';
+    return;
+  }
+
+  els.fbSignSelect.classList.remove('hidden-ctrl');
+  els.fbSignCustom.classList.add('hidden-ctrl');
+
+  const names = ids.map((id) => getDisplaySignName(id));
+  names.forEach((name, idx) => {
+    const o = document.createElement('option');
+    o.value = name;
+    o.textContent = `${idx + 1}. ${name}`;
+    els.fbSignSelect.appendChild(o);
+  });
+
+  if (names.length >= 2) {
+    const sep = document.createElement('optgroup');
+    sep.label = 'Transitions in Active Sequence';
+    for (let i = 0; i < names.length - 1; i++) {
+      const o = document.createElement('option');
+      o.value = `Transition: ${names[i]} -> ${names[i + 1]}`;
+      o.textContent = `${names[i]} → ${names[i + 1]}`;
+      sep.appendChild(o);
+    }
+    const allOpt = document.createElement('option');
+    allOpt.value = `Entire sequence (${names.join(' -> ')})`;
+    allOpt.textContent = 'All signs in active sequence';
+    sep.appendChild(allOpt);
+    els.fbSignSelect.appendChild(sep);
+  }
+
+  // Default to whichever sign is currently playing at the playhead
+  if (_lastActiveSeqIdx >= 0 && _lastActiveSeqIdx < names.length) {
+    els.fbSignSelect.selectedIndex = _lastActiveSeqIdx;
+  }
+}
+
+function openFeedbackModal() {
+  if (!els.feedbackModal) return;
+  const signRadio = els.feedbackModal.querySelector('input[name="fb-type"][value="sign"]');
+  if (signRadio) signRadio.checked = true;
+  populateFeedbackSignList();
+  syncFeedbackModalFields();
+  els.feedbackModal.classList.remove('hidden');
+  els.fbDetails?.focus();
+}
+
+function closeFeedbackModal() {
+  els.feedbackModal?.classList.add('hidden');
+}
+
+function buildFeedbackPayload() {
+  const fbType = getFeedbackType();
+  const isSign = fbType === 'sign';
+  const targetSign = isSign
+    ? ((state.queueIds?.length ? els.fbSignSelect?.value : els.fbSignCustom?.value?.trim()) || 'Unspecified sign')
+    : '';
+  const category = els.fbCategory?.value || (isSign ? 'Sign Feedback' : 'General Feedback');
+  const details = (els.fbDetails?.value || '').trim();
+
+  const title = isSign
+    ? `[Sign Feedback] ${targetSign} — ${category}`
+    : `[Feedback] ${category}`;
+  const labels = isSign ? 'sign-feedback' : 'feedback';
+
+  const lines = [];
+  if (isSign) {
+    lines.push(`**Feedback Type:** Sign in Sequence`);
+    lines.push(`**Sign / Transition:** ${targetSign}`);
+  } else {
+    lines.push(`**Feedback Type:** General Feedback`);
+  }
+  lines.push(`**Category:** ${category}`);
+  lines.push('');
+  lines.push('### Details');
+  lines.push(details || '_(Add details here)_');
+
+  if (els.fbIncludeCtx?.checked) {
+    const seqNames = (state.queueIds || []).map((id) => getDisplaySignName(id));
+    const activeSeq = (state.compareMode && state.compareSeqA) ? state.compareSeqA : state.sequence;
+    lines.push('');
+    lines.push('### Session Context');
+    lines.push(`- **Active Sequence:** ${seqNames.length ? seqNames.join(' -> ') : '(empty)'}`);
+    if (activeSeq) {
+      lines.push(`- **Playhead:** frame ${Math.round(state.timelineFrame)} / ${activeSeq.totalFrames} (${(state.timelineFrame / activeSeq.fps).toFixed(2)}s)`);
+    }
+    lines.push(`- **Mode:** ${state.playbackMode} | **Cut:** ${state.cutMode} | **Transition:** ${state.transitionStyle} | **Curve:** ${state.easeMode}`);
+    lines.push(`- **Blend:** ${state.blendFrames}f (auto=${state.autoBlend}) | **Anti-Clip:** ${state.antiClipMode} (${state.clearanceCm}cm) | **Compare A/B:** ${state.compareMode}`);
+  }
+
+  return { title, labels, body: lines.join('\n') };
+}
+
+els.btnFeedback?.addEventListener('click', openFeedbackModal);
+els.btnFeedbackClose?.addEventListener('click', closeFeedbackModal);
+els.btnFeedbackCancel?.addEventListener('click', closeFeedbackModal);
+els.feedbackModal?.addEventListener('click', (e) => {
+  if (e.target === els.feedbackModal) closeFeedbackModal();
+});
+els.feedbackModal?.querySelectorAll('input[name="fb-type"]').forEach((r) => {
+  r.addEventListener('change', syncFeedbackModalFields);
+});
+
+els.btnFeedbackCopy?.addEventListener('click', async () => {
+  const { title, body } = buildFeedbackPayload();
+  const full = `${title}\n\n${body}`;
+  try {
+    await navigator.clipboard.writeText(full);
+    showToast('Feedback copied to clipboard!');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = full;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast('Feedback copied to clipboard!');
+  }
+});
+
+els.btnFeedbackSubmit?.addEventListener('click', () => {
+  const { title, labels, body } = buildFeedbackPayload();
+  const params = new URLSearchParams({ title, body, labels });
+  window.open(`${GITHUB_ISSUES_URL}?${params.toString()}`, '_blank', 'noopener,noreferrer');
+  if (els.fbDetails) els.fbDetails.value = '';
+  closeFeedbackModal();
+  showToast('Opened pre-filled GitHub feedback form in a new tab.');
+});
+
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'Escape' && els.feedbackModal && !els.feedbackModal.classList.contains('hidden')) {
+    closeFeedbackModal();
+    return;
+  }
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (e.code === 'Space') {
     e.preventDefault();
     els.btnPlay.click();

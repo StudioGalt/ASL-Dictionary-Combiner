@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Studio Galt — SLERP Dictionary Combiner</title>
-  <link rel="stylesheet" href="./styles.css?v=15" />
+  <link rel="stylesheet" href="./styles.css?v=16" />
   <script type="importmap">
     {
       "imports": {
@@ -27,6 +27,7 @@
         <input id="file-load-txt" type="file" accept=".txt,text/plain" style="display:none" />
         <button id="btn-skeleton" title="Toggle 116-bone Unreal (Deform Rig) overlay">Skeleton</button>
         <button id="btn-compare" title="Work in Progress: Side-by-side A/B comparison of SLERP Bridge vs Motion-Matched Inertialization">Compare A/B (WIP)</button>
+        <button id="btn-feedback" title="Submit feedback on a sign in your sequence or general app feedback">Feedback</button>
         <div class="export-menu-wrap">
           <button id="btn-export-menu" class="primary" title="Export project .txt, video .webm, animated .glb, .bvh, or baked JSON">Export ▾</button>
           <div id="export-menu" class="export-menu hidden">
@@ -272,7 +273,65 @@
     </footer>
   </div>
 
+  <div id="feedback-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="feedback-modal-title">Submit Feedback</h2>
+        <button id="btn-feedback-close" class="ghost modal-close" title="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="fb-field">
+          <span class="fb-label">What is your feedback about?</span>
+          <div class="fb-radio-row">
+            <label class="fb-radio-card">
+              <input type="radio" name="fb-type" value="sign" checked />
+              <div>
+                <div class="fb-radio-title">A sign being used</div>
+                <div class="fb-radio-desc">Report quality, timing, handshape, or transition for a sign in your sequence</div>
+              </div>
+            </label>
+            <label class="fb-radio-card">
+              <input type="radio" name="fb-type" value="general" />
+              <div>
+                <div class="fb-radio-title">General feedback</div>
+                <div class="fb-radio-desc">Feature ideas, bugs, export issues, or overall thoughts</div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div id="fb-sign-group" class="fb-field">
+          <label class="fb-label" for="fb-sign-select">Select sign from active sequence</label>
+          <select id="fb-sign-select" class="fb-select"></select>
+          <input id="fb-sign-custom" class="fb-input hidden-ctrl" type="text" placeholder="Enter sign name (no signs in sequence yet)..." />
+        </div>
+
+        <div class="fb-field">
+          <label class="fb-label" for="fb-category">Category</label>
+          <select id="fb-category" class="fb-select"></select>
+        </div>
+
+        <div class="fb-field">
+          <label class="fb-label" for="fb-details">Details</label>
+          <textarea id="fb-details" class="fb-textarea" rows="4" placeholder="Describe what you noticed (e.g., frame/handshape issue, clipping, or suggestion)..."></textarea>
+        </div>
+
+        <label class="checkbox-ctrl">
+          <input id="fb-include-ctx" type="checkbox" checked />
+          Include active sequence, current frame, and transition settings
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-feedback-copy" title="Copy formatted feedback to clipboard (no GitHub account needed)">Copy Feedback</button>
+        <div class="modal-footer-right">
+          <button id="btn-feedback-cancel" class="ghost">Cancel</button>
+          <button id="btn-feedback-submit" class="primary">Submit on GitHub →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
-  <script type="module" src="./app.js?v=15"></script>
+  <script type="module" src="./app.js?v=16"></script>
 </body>
 </html>
