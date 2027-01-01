@@ -31,7 +31,7 @@ from pathlib import Path
 import bpy
 
 DEFORM_COLLECTION = "Unreal (Deform Rig)"
-DEFAULT_RIG = Path(r"H:\Galt Workspace\AvatarFolder\Galtis 8 20261121.blend")
+DEFAULT_RIG = Path(r"H:\Galt Workspace\AvatarFolder\Galtis 8 20270101.blend")
 DEFAULT_WORKSPACE = Path(r"H:\Galt Workspace")
 DEFAULT_OUT = Path(__file__).resolve().parent / "web" / "assets"
 
